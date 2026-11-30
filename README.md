@@ -10,6 +10,16 @@ A small Windows tray app that shows **who's working on what** on GitHub, and whe
   - **Review requests:** PRs waiting for your review.
   - **CI/CD:** the default branch's state, your current branch's latest run, recent workflow runs, and the last production deploy ("3 commits behind").
 - **Toasts:** when the default branch goes red, and when someone requests your review. Click the toast to open the run or the PR.
+- **Pin** (header icon): keeps the flyout open while you click elsewhere, for example to take a screenshot.
+
+## How it stays up to date
+
+Every 15 seconds GhTray does a cheap change check rather than a full reload:
+
+- **Each repo:** conditional requests (ETags) on recently updated issues and PRs, workflow runs, and default-branch commits. When nothing changed, GitHub answers "304 Not Modified", and those answers don't count against your rate limit.
+- **The board:** its `updatedAt` stamp, which moves whenever any item changes (1 GraphQL point).
+
+Only when something changed does it do a full refresh, so updates usually show within 15–30 seconds. A full refresh also runs every `pollMinutes` as a fallback. GitHub webhooks would be instant, but they need a public server, which a desktop app doesn't have.
 
 ## Where the data comes from
 
@@ -39,24 +49,44 @@ To add the board scope to your `gh` login:
 gh auth refresh -s read:project
 ```
 
-### 2. Pick what to watch
+**More than one account**, for example school and personal: log both into the GitHub CLI with `gh auth login`. Each view (see below) picks which login it uses. GhTray asks `gh auth token --user <login>` and never switches your active `gh` account.
 
-The quickest way is right-click › **Choose repo folder…** and select a local clone. No config file is needed for that.
+### 2. Pick what to watch: Settings
 
-For more repos or a board, use right-click › **Edit config**. It creates `config.json` next to the exe from [config.example.json](config.example.json), and changes apply as soon as you save. Every key is optional and has a default:
+Right-click › **Settings…**. It also opens by itself on first run. Settings work with **views**. A view is:
+
+- **Account:** one of your GitHub CLI logins.
+- **Board:** optional. Pick from every board that account can see, then tick which **columns** count as active. The columns are read from the board itself.
+- **Repositories:** pick from the account's repos (filterable), or type any `owner/name`. The first repo you check gets the CI/CD section.
+- **Deploy environment:** the GitHub environment used for the "N commits behind" line.
+
+Make one view per context, for example "School project" and "Personal". Switch between them with right-click › **View**. Only the active view's sources are fetched, so people from one view never show up in another.
+
+Settings saves to `config.json` next to the exe, and the app reloads it right away. You can still edit the file by hand. Note that saving from the window drops comments, and every key has a default:
 
 ```jsonc
 {
-  "project": { "ownerType": "organization", "owner": "my-org", "number": 1,
-               "activeStatuses": ["In Progress", "In Review", "Blocked"], "includeDrafts": true },
-  "repos":   { "names": ["my-org/api"], "commitDays": 14, "blockedLabels": ["blocked"] },
-  "ci":      { "enabled": true, "deployEnvironment": "production" },
+  "views": [
+    {
+      "name": "School project",
+      "account": "school-login",
+      "project": { "ownerType": "organization", "owner": "my-org", "number": 41, "activeStatuses": ["In progress", "In review"] },
+      "repos":   { "names": ["my-org/api"], "commitDays": 14, "blockedLabels": ["blocked"] },
+      "ci":      { "deployEnvironment": "production" }
+    }
+  ],
   "notifications": { "mainFailed": true, "reviewRequested": true },
   "pollMinutes": 3
 }
 ```
 
-The app saves the repo folder and the pill on/off setting itself, in `%LOCALAPPDATA%\GhTray\state.json`.
+An older config without `views` (a top-level `project`/`repos`, plus an optional `accounts` owner → login map) still works. Settings turns it into one view the first time you save.
+
+Each source is fetched on its own, so if one repo or board fails, it shows as a warning over the data that did load.
+
+The quickest way to watch a single repo is right-click › **Choose repo folder…** and pick a local clone. That repo is added to the active view and follows your checked-out branch.
+
+The app keeps the active view, the repo folder and the pill on/off setting in `%LOCALAPPDATA%\GhTray\state.json`.
 
 ## Menu
 
@@ -64,8 +94,9 @@ Right-click the tray icon:
 
 - Refresh now
 - Open in browser
+- **View ›** switch between your views
+- **Settings…**
 - Choose or forget the repo folder
-- Edit config
 - **Show on taskbar** (the pill)
 - Start with Windows
 - Exit

@@ -11,9 +11,30 @@ public sealed class GitHubException(string message) : Exception(message);
 public sealed class GitHubClient
 {
     private static readonly HttpClient Http = CreateHttp();
-    private readonly string _token;
+    private readonly AppConfig _cfg;
+    private readonly Dictionary<string, Task<string>> _tokens = new(StringComparer.OrdinalIgnoreCase);
 
-    public GitHubClient(string token) => _token = token;
+    public GitHubClient(AppConfig cfg) => _cfg = cfg;
+
+    /// <summary>Token for an owner: its mapped gh account if listed in "accounts", else the default token. Cached per client.</summary>
+    private Task<string> TokenForAsync(string? owner)
+    {
+        var account = _cfg.AccountFor(owner) ?? _cfg.Account;
+        var key = account ?? "";
+        lock (_tokens)
+        {
+            if (!_tokens.TryGetValue(key, out var t))
+                _tokens[key] = t = account is null ? ResolveTokenAsync(_cfg) : AccountTokenAsync(account);
+            return t;
+        }
+    }
+
+    private static async Task<string> AccountTokenAsync(string login)
+    {
+        var (ok, output) = await Proc.RunAsync("gh", $"auth token --user {login}");
+        if (ok && output.Length > 0) return output;
+        throw new ConfigException($"GitHub CLI has no login for \"{login}\". Run: gh auth login");
+    }
 
     private static HttpClient CreateHttp()
     {
@@ -43,42 +64,116 @@ public sealed class GitHubClient
 
     // ================================================================ fetch
 
-    public async Task<Snapshot> FetchAsync(AppConfig cfg, RepoFolderInfo? folder)
+    private sealed record RepoOutcome(string Name, RepoResult? Result, Exception? Error);
+
+    /// <summary>
+    /// Fetches every source. A source that fails (no access, missing scope, typo) becomes a warning,
+    /// as long as at least one other source worked; if they all fail, the first error is thrown.
+    /// </summary>
+    public async Task<Snapshot> FetchAsync(RepoFolderInfo? folder)
     {
+        var cfg = _cfg;
         var items = new List<WorkItem>();
         var avatars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var lastActive = new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
+        var warnings = new List<string>();
+        Exception? firstError = null;
+        var succeeded = 0;
         string? title = null, boardUrl = null;
+
+        void Fail(string what, Exception ex)
+        {
+            firstError ??= ex;
+            warnings.Add($"{what}: {ex.Message}");
+        }
 
         if (cfg.Project is { } p)
         {
-            var (t, url) = await FetchProjectAsync(p, items, avatars);
-            title = t;
-            boardUrl = url;
+            try
+            {
+                var projectItems = new List<WorkItem>();
+                var (t, url) = await FetchProjectAsync(p, projectItems, avatars);
+                items.AddRange(projectItems);
+                title = t;
+                boardUrl = url;
+                succeeded++;
+            }
+            catch (Exception ex) when (ex is GitHubException or ConfigException)
+            {
+                Fail($"{p.Owner} project #{p.Number}", ex);
+            }
         }
 
         CiInfo? ci = null;
         if (cfg.Repos is { Names.Count: > 0 } r)
         {
             var primary = cfg.PrimaryRepo;
-            var tasks = r.Names.Select(n => FetchRepoAsync(n, r, cfg.Ci, n.Equals(primary, StringComparison.OrdinalIgnoreCase))).ToList();
-            var results = await Task.WhenAll(tasks);
-            foreach (var res in results)
+            var outcomes = await Task.WhenAll(r.Names.Select(async n =>
             {
+                try
+                {
+                    return new RepoOutcome(n, await FetchRepoAsync(n, r, cfg.Ci, n.Equals(primary, StringComparison.OrdinalIgnoreCase)), null);
+                }
+                catch (Exception ex) when (ex is GitHubException or ConfigException)
+                {
+                    return new RepoOutcome(n, null, ex);
+                }
+            }));
+
+            foreach (var o in outcomes)
+            {
+                if (o.Result is not { } res)
+                {
+                    Fail(o.Name, o.Error!);
+                    continue;
+                }
+                succeeded++;
                 items.AddRange(res.Items);
                 foreach (var (k, v) in res.Avatars) avatars.TryAdd(k, v);
                 foreach (var (k, v) in res.LastActive)
                     if (!lastActive.TryGetValue(k, out var cur) || v > cur) lastActive[k] = v;
                 if (res.Ci is not null) ci = res.Ci;
+                boardUrl ??= res.Url;
             }
-            boardUrl ??= results[0].Url;
             title ??= r.Names.Count == 1 ? r.Names[0] : $"{r.Names.Count} repositories";
 
             if (ci is not null && cfg.Ci.Enabled)
-                ci = await AddRunsAsync(ci, folder?.Repo.Equals(ci.Repo, StringComparison.OrdinalIgnoreCase) == true ? folder.Branch : null, cfg.Ci);
+            {
+                try
+                {
+                    ci = await AddRunsAsync(ci, folder?.Repo.Equals(ci.Repo, StringComparison.OrdinalIgnoreCase) == true ? folder.Branch : null);
+                }
+                catch (GitHubException ex)
+                {
+                    warnings.Add($"CI runs: {ex.Message}");
+                }
+            }
         }
 
-        var (viewer, reviews) = await FetchViewerAndReviewsAsync(cfg.Repos?.Names);
+        if (succeeded == 0 && firstError is not null)
+            throw firstError is GitHubException ? new GitHubException(warnings[0]) : new ConfigException(warnings[0]);
+
+        // Review requests, once per account (each login only sees its own requests).
+        string? viewer = null;
+        var reviews = new List<ReviewRequest>();
+        var groups = (cfg.Repos?.Names ?? [])
+            .GroupBy(n => cfg.AccountFor(n.Split('/')[0]) ?? "", StringComparer.OrdinalIgnoreCase)
+            .Select(g => (Owner: (string?)g.First().Split('/')[0], Repos: (List<string>?)g.ToList()))
+            .ToList();
+        if (groups.Count == 0) groups.Add((cfg.Project?.Owner, null));
+        foreach (var (owner, repos) in groups)
+        {
+            try
+            {
+                var (v, list) = await FetchViewerAndReviewsAsync(owner, repos);
+                if (cfg.AccountFor(owner) is null || viewer is null) viewer = v;
+                reviews.AddRange(list.Where(x => reviews.All(y => y.Url != x.Url)));
+            }
+            catch (Exception ex) when (ex is GitHubException or ConfigException)
+            {
+                warnings.Add($"Review requests: {ex.Message}");
+            }
+        }
 
         // ---- build people
         var people = new Dictionary<string, Person>(StringComparer.OrdinalIgnoreCase);
@@ -106,7 +201,7 @@ public sealed class GitHubClient
             .ThenBy(x => x.Login, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        return new Snapshot(title ?? "GitHub", boardUrl, ordered, ci, reviews, viewer, DateTime.Now);
+        return new Snapshot(title ?? "GitHub", boardUrl, ordered, ci, reviews, viewer, DateTime.Now, warnings);
     }
 
     // ---------------------------------------------------------------- fragments
@@ -178,7 +273,7 @@ public sealed class GitHubClient
 
         for (var page = 0; page < 50; page++)
         {
-            var data = await QueryAsync(query, new { login = p.Owner, number = p.Number, status = p.StatusField, cursor });
+            var data = await QueryAsync(p.Owner, query, new { login = p.Owner, number = p.Number, status = p.StatusField, cursor });
 
             var owner = data.Obj("owner") ?? throw new GitHubException($"No {p.OwnerType} named \"{p.Owner}\".");
             var project = owner.Obj("projectV2")
@@ -262,7 +357,7 @@ public sealed class GitHubClient
         var parts = fullName.Split('/');
         var env = ciOpts.DeployEnvironment;
         var wantDeploy = isPrimary && ciOpts.Enabled && !string.IsNullOrWhiteSpace(env);
-        var data = await QueryAsync(RepoQuery + Fragments, new
+        var data = await QueryAsync(parts[0], RepoQuery + Fragments, new
         {
             owner = parts[0],
             name = parts[1],
@@ -423,7 +518,7 @@ public sealed class GitHubClient
 
     // ---------------------------------------------------------------- CI (REST)
 
-    private async Task<CiInfo> AddRunsAsync(CiInfo ci, string? currentBranch, CiOptions opts)
+    private async Task<CiInfo> AddRunsAsync(CiInfo ci, string? currentBranch)
     {
         var runs = await GetRunsAsync($"repos/{ci.Repo}/actions/runs?per_page=6");
         CiRun? branchRun = null;
@@ -480,11 +575,11 @@ public sealed class GitHubClient
         }
         """;
 
-    private async Task<(string? Viewer, List<ReviewRequest> Reviews)> FetchViewerAndReviewsAsync(List<string>? repos)
+    private async Task<(string? Viewer, List<ReviewRequest> Reviews)> FetchViewerAndReviewsAsync(string? owner, List<string>? repos)
     {
         var q = "is:open is:pr archived:false review-requested:@me";
         if (repos is { Count: > 0 }) q += " " + string.Join(" ", repos.Select(r => "repo:" + r));
-        var data = await QueryAsync(ViewerQuery, new { q });
+        var data = await QueryAsync(owner, ViewerQuery, new { q });
         var list = new List<ReviewRequest>();
         foreach (var n in data.GetProperty("search").GetProperty("nodes").EnumerateArray())
             if (n.Str("url") is { } url)
@@ -492,16 +587,80 @@ public sealed class GitHubClient
         return (data.Obj("viewer")?.Str("login"), list);
     }
 
+    // ================================================================ change detection
+
+    private const string BoardStampQuery = """
+        query($login: String!, $number: Int!) { owner: __ROOT__(login: $login) { projectV2(number: $number) { updatedAt } } }
+        """;
+
+    /// <summary>
+    /// Cheap "did anything change?" check, run every few seconds between full refreshes:
+    /// - per repo, conditional GETs (ETag) on recently updated issues/PRs, workflow runs and default-branch commits.
+    ///   An unchanged answer is "304 Not Modified", which GitHub doesn't count against the rate limit;
+    /// - for the board, its updatedAt stamp (1 GraphQL point), which moves whenever any item changes.
+    /// The first call only records the current state and returns false.
+    /// </summary>
+    public async Task<bool> HasChangesAsync(ChangeTracker t)
+    {
+        var checks = new List<Task<bool>>();
+        foreach (var repo in _cfg.Repos?.Names ?? [])
+        {
+            checks.Add(EtagChangedAsync(t, $"repos/{repo}/issues?state=all&sort=updated&direction=desc&per_page=1"));
+            checks.Add(EtagChangedAsync(t, $"repos/{repo}/actions/runs?per_page=1"));
+            checks.Add(EtagChangedAsync(t, $"repos/{repo}/commits?per_page=1"));
+        }
+        if (_cfg.Project is { } p) checks.Add(BoardChangedAsync(t, p));
+        var results = await Task.WhenAll(checks);
+        return results.Any(x => x);
+    }
+
+    private async Task<bool> EtagChangedAsync(ChangeTracker t, string path)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, path);
+        var known = t.Etags.TryGetValue(path, out var etag);
+        if (known) req.Headers.TryAddWithoutValidation("If-None-Match", etag);
+        req.Headers.Authorization = new AuthenticationHeaderValue("bearer", await TokenForAsync(path.Split('/')[1]));
+        try
+        {
+            using var resp = await Http.SendAsync(req);
+            if (resp.StatusCode == HttpStatusCode.NotModified) return false;
+            if (!resp.IsSuccessStatusCode || resp.Headers.ETag is not { } tag) return false;
+            t.Etags[path] = tag.ToString();
+            return known && tag.ToString() != etag;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            return false; // offline: the regular refresh reports it
+        }
+    }
+
+    private async Task<bool> BoardChangedAsync(ChangeTracker t, ProjectSource p)
+    {
+        try
+        {
+            var data = await QueryAsync(p.Owner, BoardStampQuery.Replace("__ROOT__", p.OwnerType), new { login = p.Owner, number = p.Number });
+            var stamp = data.Obj("owner")?.Obj("projectV2")?.Str("updatedAt");
+            if (stamp is null) return false;
+            var changed = t.BoardStamp is not null && stamp != t.BoardStamp;
+            t.BoardStamp = stamp;
+            return changed;
+        }
+        catch (Exception ex) when (ex is GitHubException or ConfigException)
+        {
+            return false;
+        }
+    }
+
     // ================================================================ transport
 
-    private async Task<JsonElement> QueryAsync(string query, object variables)
+    private async Task<JsonElement> QueryAsync(string? owner, string query, object variables)
     {
         var body = JsonSerializer.Serialize(new { query, variables });
         using var req = new HttpRequestMessage(HttpMethod.Post, "graphql")
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json"),
         };
-        var text = await SendAsync(req);
+        var text = await SendAsync(req, owner);
 
         using var doc = JsonDocument.Parse(text);
         var root = doc.RootElement;
@@ -527,7 +686,7 @@ public sealed class GitHubClient
         using var req = new HttpRequestMessage(HttpMethod.Get, path);
         try
         {
-            var text = await SendAsync(req);
+            var text = await SendAsync(req, path.StartsWith("repos/") ? path.Split('/')[1] : null);
             using var doc = JsonDocument.Parse(text);
             return doc.RootElement.Clone();
         }
@@ -537,9 +696,11 @@ public sealed class GitHubClient
         }
     }
 
-    private async Task<string> SendAsync(HttpRequestMessage req)
+    private async Task<string> SendAsync(HttpRequestMessage req, string? owner) => await SendRawAsync(req, await TokenForAsync(owner));
+
+    private static async Task<string> SendRawAsync(HttpRequestMessage req, string token)
     {
-        req.Headers.Authorization = new AuthenticationHeaderValue("bearer", _token);
+        req.Headers.Authorization = new AuthenticationHeaderValue("bearer", token);
         HttpResponseMessage resp;
         try
         {
@@ -597,7 +758,7 @@ internal static class J
 /// <summary>Runs a console tool without flashing a window.</summary>
 internal static class Proc
 {
-    public static async Task<(bool Ok, string Output)> RunAsync(string exe, string args, string? cwd = null)
+    public static async Task<(bool Ok, string Output)> RunAsync(string exe, string args, string? cwd = null, bool combineStderr = false)
     {
         try
         {
@@ -610,9 +771,11 @@ internal static class Proc
                 WorkingDirectory = cwd ?? "",
             });
             if (p is null) return (false, "");
-            var output = await p.StandardOutput.ReadToEndAsync();
+            var stdout = p.StandardOutput.ReadToEndAsync();
+            var stderr = p.StandardError.ReadToEndAsync(); // always drain, or a chatty tool can block
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await p.WaitForExitAsync(cts.Token);
+            var output = await stdout + (combineStderr ? "\n" + await stderr : "");
             return (p.ExitCode == 0, output.Trim());
         }
         catch

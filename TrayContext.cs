@@ -16,9 +16,17 @@ public sealed class TrayContext : ApplicationContext
     private readonly System.Windows.Forms.Timer _pollTimer = new();
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 700 };
     private readonly System.Windows.Forms.Timer _pillGuard = new() { Interval = 2000 };
-    private readonly ToolStripMenuItem _startupItem, _openBoardItem, _folderItem, _clearFolderItem, _pillItem;
+    private readonly ToolStripMenuItem _startupItem, _openBoardItem, _folderItem, _clearFolderItem, _pillItem, _viewMenu;
     private FileSystemWatcher? _configWatcher, _headWatcher;
     private TaskbarPill? _pill;
+    private SettingsForm? _settings;
+
+    // fast change detection between full refreshes
+    private readonly System.Windows.Forms.Timer _changeTimer = new() { Interval = 15_000 };
+    private GitHubClient? _client;
+    private ChangeTracker _tracker = new();
+    private string? _trackerKey;
+    private bool _checking;
 
     private Snapshot? _last;
     private string? _error;
@@ -38,6 +46,7 @@ public sealed class TrayContext : ApplicationContext
         _popup.RefreshRequested += () => _ = RefreshAsync();
 
         _openBoardItem = new ToolStripMenuItem("Open in browser", null, (_, _) => Shell.Open(_last?.BoardUrl)) { Enabled = false };
+        _viewMenu = new ToolStripMenuItem("View");
         _folderItem = new ToolStripMenuItem("Choose repo folder…", null, (_, _) => ChooseFolder());
         _clearFolderItem = new ToolStripMenuItem("Forget repo folder", null, (_, _) => SetFolder(null));
         _pillItem = new ToolStripMenuItem("Show on taskbar", null, (_, _) => TogglePill()) { Checked = _state.ShowPill };
@@ -47,9 +56,11 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add("Refresh now", null, (_, _) => _ = RefreshAsync());
         menu.Items.Add(_openBoardItem);
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(_viewMenu);
+        menu.Items.Add("Settings…", null, (_, _) => OpenSettings());
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_folderItem);
         menu.Items.Add(_clearFolderItem);
-        menu.Items.Add("Edit config", null, (_, _) => EditConfig());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_pillItem);
         menu.Items.Add(_startupItem);
@@ -67,12 +78,18 @@ public sealed class TrayContext : ApplicationContext
         _pollTimer.Start();
 
         _debounce.Tick += (_, _) => { _debounce.Stop(); _ = RefreshAsync(); };
+        _changeTimer.Tick += async (_, _) => await CheckForChangesAsync();
+        _changeTimer.Start();
         _pillGuard.Tick += (_, _) => EnsurePill();
         _pillGuard.Start();
 
         WatchConfig();
         EnsurePill();
         _ = RefreshAsync();
+
+        // First run: nothing configured yet, so go straight to picking a repo or board.
+        if (!File.Exists(AppConfig.FilePath) && _state.RepoFolder is null)
+            _popup.BeginInvoke(OpenSettings);
     }
 
     // ================================================================ refresh
@@ -89,14 +106,28 @@ public sealed class TrayContext : ApplicationContext
                 ? $"{Path.GetFileName(_state.RepoFolder)} has no GitHub 'origin' remote."
                 : null;
 
-            var cfg = AppConfig.Load(_folder?.Repo); // re-read every time so edits apply without restart
+            var cfg = AppConfig.Load(_folder?.Repo, _state.ActiveView); // re-read every time so edits apply without restart
             _pollTimer.Interval = cfg.PollMinutes * 60_000;
 
-            var token = await GitHubClient.ResolveTokenAsync(cfg);
-            var snap = await new GitHubClient(token).FetchAsync(cfg, _folder);
+            var client = new GitHubClient(cfg);
+            var snap = await client.FetchAsync(_folder);
+            _client = client;
+            var key = $"{cfg.Name}|{cfg.Account}|{cfg.Project?.Owner}#{cfg.Project?.Number}|{string.Join(",", cfg.Repos?.Names ?? [])}";
+            if (key != _trackerKey)
+            {
+                _tracker = new ChangeTracker(); // different sources: start fresh (the next check only records state)
+                _trackerKey = key;
+            }
             Notify(cfg, snap);
             _last = snap;
-            _error = folderWarning;
+            // Partial failures (one repo or the board unreachable) show as a warning over the data that did load.
+            var problems = snap.Warnings.Prepend(folderWarning).OfType<string>().ToList();
+            _error = problems.Count switch
+            {
+                0 => null,
+                1 => problems[0],
+                _ => $"{problems[0]} (+{problems.Count - 1} more)",
+            };
         }
         catch (Exception ex) when (ex is ConfigException or GitHubException)
         {
@@ -119,6 +150,25 @@ public sealed class TrayContext : ApplicationContext
         }
     }
 
+    /// <summary>Every 15 s: ask GitHub (cheaply) whether anything changed, and only then do a full refresh.</summary>
+    private async Task CheckForChangesAsync()
+    {
+        if (_busy || _checking || _client is null) return;
+        _checking = true;
+        try
+        {
+            if (await _client.HasChangesAsync(_tracker)) await RefreshAsync();
+        }
+        catch
+        {
+            // the regular refresh reports problems
+        }
+        finally
+        {
+            _checking = false;
+        }
+    }
+
     private void UpdateUi()
     {
         var title = _last?.Title ?? "GitHub";
@@ -135,6 +185,7 @@ public sealed class TrayContext : ApplicationContext
 
     private void UpdateMenu()
     {
+        BuildViewMenu();
         _openBoardItem.Enabled = !string.IsNullOrEmpty(_last?.BoardUrl);
         _openBoardItem.Text = _last?.BoardUrl?.Contains("/projects/") == true ? "Open project in browser" : "Open repository in browser";
         _folderItem.Text = _state.RepoFolder is { } f
@@ -199,7 +250,14 @@ public sealed class TrayContext : ApplicationContext
         // Clicking the icon while the popup is open first deactivates (= hides) it;
         // don't immediately re-open it on that same click.
         if ((DateTime.Now - _popup.LastHidden).TotalMilliseconds < 300) return;
-        _popup.ShowAnchored(anchor);
+        // Let Explorer finish handling the click (it re-focuses the taskbar on mouse-up) before we take focus.
+        _ = ShowSoonAsync(anchor);
+    }
+
+    private async Task ShowSoonAsync(Point? anchor)
+    {
+        await Task.Delay(80);
+        if (!_popup.Visible) _popup.ShowAnchored(anchor);
     }
 
     private void TogglePill()
@@ -313,18 +371,62 @@ public sealed class TrayContext : ApplicationContext
 
     // ================================================================ config
 
-    private void EditConfig()
+    private void OpenSettings()
     {
-        try
+        _popup.HidePopup();
+        if (_settings is { IsDisposed: false })
         {
-            if (!File.Exists(AppConfig.FilePath))
-                File.WriteAllText(AppConfig.FilePath, AppConfig.ExampleText());
-            System.Diagnostics.Process.Start("notepad.exe", $"\"{AppConfig.FilePath}\"");
+            _settings.Activate();
+            return;
         }
-        catch (Exception ex)
+        _settings = new SettingsForm(_last is null ? _state.ActiveView : _state.ActiveView ?? CurrentViewName());
+        _settings.Saved += view =>
         {
-            _error = $"Couldn't open config: {ex.Message}";
-            UpdateUi();
+            _state.ActiveView = view; // the view you were editing becomes the one shown
+            _state.Save();
+            _lastCi = null;
+            _knownReviews = null; // don't toast everything that's already waiting in the new view
+            _ = RefreshAsync();
+        };
+        _settings.FormClosed += (_, _) => _settings = null;
+        _settings.Show();
+        _settings.Activate();
+    }
+
+    private string? CurrentViewName()
+    {
+        try { return AppConfig.ReadFile()?.Views.FirstOrDefault()?.Name; }
+        catch (ConfigException) { return null; }
+    }
+
+    /// <summary>Fills the View submenu from config.json each time the menu opens.</summary>
+    private void BuildViewMenu()
+    {
+        _viewMenu.DropDownItems.Clear();
+        List<ViewConfig> views;
+        try { views = AppConfig.ReadFile()?.Views ?? []; }
+        catch (ConfigException) { views = []; }
+
+        _viewMenu.Visible = views.Count > 0;
+        if (views.Count == 0) return;
+        var active = views.FirstOrDefault(v => v.Name.Equals(_state.ActiveView, StringComparison.OrdinalIgnoreCase)) ?? views[0];
+        _viewMenu.Text = $"View: {active.Name}";
+        foreach (var v in views)
+        {
+            var item = new ToolStripMenuItem(v.Name) { Checked = v == active };
+            if (v.Account is { Length: > 0 } acc) item.ShortcutKeyDisplayString = acc;
+            item.Click += (_, _) =>
+            {
+                if (v == active) return;
+                _state.ActiveView = v.Name;
+                _state.Save();
+                _lastCi = null;
+                _knownReviews = null;
+                _last = null; // don't keep showing the other view's faces while loading
+                UpdateUi();
+                _ = RefreshAsync();
+            };
+            _viewMenu.DropDownItems.Add(item);
         }
     }
 
@@ -386,6 +488,7 @@ public sealed class TrayContext : ApplicationContext
     {
         _tray.Visible = false; // otherwise a ghost icon lingers until hovered
         _pollTimer.Stop();
+        _changeTimer.Stop();
         _pillGuard.Stop();
         _configWatcher?.Dispose();
         _headWatcher?.Dispose();
@@ -400,6 +503,7 @@ public sealed class TrayContext : ApplicationContext
         {
             _tray.Dispose();
             _pollTimer.Dispose();
+            _changeTimer.Dispose();
             _debounce.Dispose();
             _pillGuard.Dispose();
             _popup.Dispose();

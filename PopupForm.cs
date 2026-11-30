@@ -37,6 +37,7 @@ public sealed class PopupForm : Form
         DoubleBuffered = true;
         Controls.Add(_content);
         Avatars.Loaded += () => { if (Visible) { _strip?.Invalidate(); } };
+        _watch.Tick += (_, _) => WatchForeground();
     }
 
     protected override CreateParams CreateParams
@@ -57,10 +58,96 @@ public sealed class PopupForm : Form
         _ = DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
     }
 
+    // Clicking the tray icon or the pill hands focus to Explorer, and Explorer can take it back
+    // just after we open. So focus loss in the first moments after opening is ignored (we grab it again),
+    // and "click elsewhere to close" is decided by watching the foreground window instead.
+    private static readonly TimeSpan Grace = TimeSpan.FromMilliseconds(600);
+    private DateTime _shownAt;
+    private readonly System.Windows.Forms.Timer _watch = new() { Interval = 150 };
+
+    /// <summary>Pinned: stays open when you click elsewhere (e.g. to take a screenshot). Close with the pin, Esc, or the tray/pill.</summary>
+    public bool Pinned { get; private set; }
+
     protected override void OnDeactivate(EventArgs e)
     {
         base.OnDeactivate(e);
-        HidePopup();
+        if (Pinned) return;
+        if (DateTime.Now - _shownAt < Grace)
+        {
+            BeginInvoke(() => { if (Visible) ForceForeground(Handle); });
+            return;
+        }
+        // Let the watcher decide: focus may have gone to a screenshot overlay, which shouldn't close us.
+        BeginInvoke(WatchForeground);
+    }
+
+    private bool _capturing;           // a screenshot tool took focus while we were open
+    private DateTime? _awaySince;      // when focus first went to some other window
+    private bool _refocusedAfterCapture = true;
+
+    private static readonly TimeSpan CaptureGrace = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan AwayDelay = TimeSpan.FromMilliseconds(350);
+
+    private void WatchForeground()
+    {
+        if (!Visible || Pinned || DateTime.Now - _shownAt < Grace) return;
+        var fg = GetForegroundWindow();
+        if (fg == Handle || IsChildOrOwned(fg))
+        {
+            _capturing = false;
+            _awaySince = null;
+            return;
+        }
+        if (ScreenCapture.IsCaptureWindow(fg))
+        {
+            _capturing = true; // PrtScn / Win+Shift+S: stay open so we're in (and after) the screenshot
+            _refocusedAfterCapture = false;
+            _awaySince = null;
+            return;
+        }
+        if (!_refocusedAfterCapture && (_capturing || ScreenCapture.RecentlyActive(CaptureGrace)))
+        {
+            // The snip is done (or cancelled) and focus landed somewhere else, possibly via the desktop or the
+            // "snip saved" notification. Take focus back once instead of closing. If you then click another
+            // app, the normal rule applies again.
+            _capturing = false;
+            _refocusedAfterCapture = true;
+            _awaySince = null;
+            ForceForeground(Handle);
+            return;
+        }
+        // Only close once focus has stayed elsewhere for a moment, so passing windows don't close us.
+        _awaySince ??= DateTime.Now;
+        if (DateTime.Now - _awaySince.Value >= AwayDelay && !ScreenCapture.IsShellWindow(fg)) HidePopup();
+        else if (DateTime.Now - _awaySince.Value >= AwayDelay * 3) HidePopup(); // clicked the taskbar/desktop
+    }
+
+    private bool IsChildOrOwned(IntPtr h)
+    {
+        // our own tooltips etc. count as "still inside"
+        GetWindowThreadProcessId(h, out var pid);
+        return pid == Environment.ProcessId && h != IntPtr.Zero && !IsTaskbarPill(h);
+    }
+
+    private static bool IsTaskbarPill(IntPtr h) => Control.FromHandle(h) is TaskbarPill;
+
+    /// <summary>SetForegroundWindow from a background process is often refused; borrowing the foreground thread's input makes it stick.</summary>
+    private static void ForceForeground(IntPtr h)
+    {
+        var fg = GetForegroundWindow();
+        if (fg == h) return;
+        var fgThread = GetWindowThreadProcessId(fg, out _);
+        var me = GetCurrentThreadId();
+        var attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
+        try
+        {
+            BringWindowToTop(h);
+            SetForegroundWindow(h);
+        }
+        finally
+        {
+            if (attached) AttachThreadInput(me, fgThread, false);
+        }
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
@@ -72,6 +159,11 @@ public sealed class PopupForm : Form
     public void HidePopup()
     {
         if (!Visible) return;
+        _watch.Stop();
+        _capturing = false;
+        _awaySince = null;
+        _refocusedAfterCapture = true;
+        Pinned = false; // a fresh open always starts unpinned
         Hide();
         LastHidden = DateTime.Now;
     }
@@ -88,9 +180,11 @@ public sealed class PopupForm : Form
     {
         _anchor = anchor;
         Rebuild();
+        _shownAt = DateTime.Now;
         Show();
+        ForceForeground(Handle);
         Activate();
-        BringToFront();
+        _watch.Start();
     }
 
     private int S(int px) => (int)Math.Round(px * DeviceDpi / 96.0);
@@ -122,13 +216,23 @@ public sealed class PopupForm : Form
         // ---- header
         var title = Row(s?.Title ?? "GitHub", t.Fore, null, bold: true);
         title.Font = new Font(Font.FontFamily, 11f, FontStyle.Bold);
-        title.SetBounds(pad, y, inner - S(24), title.Font.Height + S(2));
+        title.SetBounds(pad, y, inner - S(52), title.Font.Height + S(2));
         title.Url = s?.BoardUrl;
         Add(title);
 
-        var refresh = Row("⟳", t.Muted, null);
-        refresh.Font = new Font(Font.FontFamily, 11f);
-        refresh.SetBounds(pad + inner - S(18), y, S(18), title.Height);
+        // icon buttons (Segoe MDL2 Assets ships with Windows 10/11)
+        var icons = new Font("Segoe MDL2 Assets", 10f);
+        var pin = Row(Pinned ? "" : "", Pinned ? t.Link : t.Muted, null);
+        pin.Font = icons;
+        pin.SetBounds(pad + inner - S(46), y + S(2), S(20), title.Height);
+        pin.Cursor = Cursors.Hand;
+        pin.Click += (_, _) => { Pinned = !Pinned; Rebuild(); if (!Pinned) ForceForeground(Handle); };
+        _tips.SetToolTip(pin, Pinned ? "Unpin (close when clicking elsewhere)" : "Pin open (stay open when clicking elsewhere)");
+        Add(pin);
+
+        var refresh = Row("", t.Muted, null);
+        refresh.Font = icons;
+        refresh.SetBounds(pad + inner - S(18), y + S(2), S(20), title.Height);
         refresh.Cursor = Cursors.Hand;
         refresh.Click += (_, _) => RefreshRequested?.Invoke();
         _tips.SetToolTip(refresh, "Refresh now");
@@ -289,47 +393,88 @@ public sealed class PopupForm : Form
 
     // ================================================================ hover card
 
-    private int CardHeight(Person p) => S(10) * 2 + CardLines(p).Sum(l => l.Height);
+    private int CardHeight(Person p) => S(10) * 2 + CardLines(p).Sum(l => l.Height + l.GapBefore);
 
-    private sealed record CardLine(string Text, Color Color, string? Url, int Height, bool IsHeader = false, string Right = "", Color? Dot = null);
+    private sealed record CardLine(string Text, Color Color, string? Url, int Height,
+        bool IsHeader = false, string Right = "", Color? Dot = null, Font? Font = null, bool Wrap = false, string? Tip = null, int GapBefore = 0);
 
+    private Font? _titleFont, _smallFont;
+    private Font TitleFont => _titleFont ??= new Font(Font.FontFamily, 9.75f, FontStyle.Bold);
+    private Font SmallFont => _smallFont ??= new Font(Font.FontFamily, 8.25f);
+
+    /// <summary>
+    /// "howest-ti-sep/2026-sep-group-6-seal-code#146" → "2026-sep-group-6-seal-code #146",
+    /// or just "#146" when everything in the view comes from one repository.
+    /// </summary>
+    private string ShortRef(WorkItem i)
+    {
+        if (i.Kind == ItemKind.Draft) return "draft";
+        var singleRepo = (_snapshot?.People ?? []).SelectMany(p => p.Items).Where(x => x.Kind != ItemKind.Draft)
+            .Select(x => x.Ref.Split('#')[0]).Distinct(StringComparer.OrdinalIgnoreCase).Count() <= 1;
+        return singleRepo ? "#" + i.Ref.Split('#').Last() : i.Ref.Split('/').Last().Replace("#", " #");
+    }
+
+    private int CardTextWidth => S(BaseWidth) - 2 - 2 * S(16) - 2 * S(12);
+
+    /// <summary>
+    /// Card layout, top to bottom:
+    ///   person ............ [status]
+    ///   Issue title (bold, up to 2 lines)
+    ///   repo #123 · issue · updated 2d ago
+    ///   ● PR #151 · all checks passed
+    ///   Also working on
+    ///   ● Other title · repo #26
+    /// </summary>
     private List<CardLine> CardLines(Person p)
     {
         var t = _theme;
         var line = Font.Height + S(5);
-        var lines = new List<CardLine> { new(p.Login, t.Fore, $"https://github.com/{p.Login}", Font.Height + S(9), IsHeader: true) };
+        var small = SmallFont.Height + S(5);
+        var lines = new List<CardLine> { new(p.Login, t.Fore, $"https://github.com/{p.Login}", Font.Height + S(10), IsHeader: true) };
 
         if (p.Primary is not { } item)
         {
-            lines.Add(new CardLine("No item in progress", t.Muted, null, line));
-            lines.Add(new CardLine(p.LastActive is { } la ? $"Last commit {Ago.Format(la)}" : "No recent commits", t.Muted, null, line));
+            lines.Add(new CardLine("No item in progress", t.Muted, null, line, GapBefore: S(4)));
+            lines.Add(new CardLine(p.LastActive is { } la ? $"Last commit {Ago.Format(la)}" : "No recent commits", t.Muted, null, small, Font: SmallFont));
             return lines;
         }
 
-        lines.Add(new CardLine(item.Kind == ItemKind.Draft ? $"draft · {item.Title}" : $"{item.Ref}  {item.Title}", t.Link,
-            item.Url ?? _snapshot?.BoardUrl, line));
+        // title: what they're working on
+        var titleHeight = TextRenderer.MeasureText(item.Title, TitleFont, new Size(CardTextWidth, int.MaxValue),
+            TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
+        var titleLines = Math.Clamp((int)Math.Ceiling(titleHeight / (double)TitleFont.Height), 1, 2);
+        lines.Add(new CardLine(item.Title, t.Fore, item.Url ?? _snapshot?.BoardUrl, titleLines * TitleFont.Height + S(6),
+            Font: TitleFont, Wrap: true, Tip: $"{item.Ref}\n{item.Title}", GapBefore: S(4)));
 
-        var meta = item.Pr is { Branch.Length: > 0 } pr
-            ? $"⑂ {pr.Branch} · updated {Ago.Format(item.UpdatedAt)}"
-            : $"updated {Ago.Format(item.UpdatedAt)}";
-        lines.Add(new CardLine(meta, t.Muted, null, line));
+        // where it lives
+        var kind = item.Kind switch { ItemKind.PullRequest => "pull request", ItemKind.Draft => "board draft", _ => "issue" };
+        var where = item.Kind == ItemKind.Draft ? kind : $"{ShortRef(item)} · {kind}";
+        lines.Add(new CardLine($"{where} · updated {Ago.Format(item.UpdatedAt)}", t.Muted, null, small, Font: SmallFont, Tip: item.Ref));
 
+        // linked / own PR and its checks
         if (item.Pr is { } info)
         {
             var label = item.Kind == ItemKind.PullRequest
-                ? (info.IsDraft ? "draft PR · " : "PR · ") + info.Checks.Describe()
+                ? $"{(info.IsDraft ? "Draft · " : "")}{Capitalise(info.Checks.Describe())}"
                 : $"PR #{info.Number}{(info.IsDraft ? " (draft)" : "")} · {info.Checks.Describe()}";
-            lines.Add(new CardLine(label, info.Checks.State == CheckState.None ? t.Muted : Avatars.CheckColor(info.Checks.State), info.Url, line));
+            lines.Add(new CardLine(label, t.Fore, info.Url, line, Dot: Avatars.CheckColor(info.Checks.State),
+                Tip: info.Branch.Length > 0 ? $"branch {info.Branch}" : null, GapBefore: S(4)));
         }
 
         var others = p.Items.Where(i => i != item).OrderByDescending(i => i.UpdatedAt).ToList();
-        foreach (var o in others.Take(MaxCardExtras))
-            lines.Add(new CardLine($"{(o.Kind == ItemKind.Draft ? "draft" : o.Ref)}  {o.Title}", t.Fore, o.Url ?? _snapshot?.BoardUrl, line,
-                Dot: Avatars.StatusColor(o.Status)));
-        if (others.Count > MaxCardExtras)
-            lines.Add(new CardLine($"+{others.Count - MaxCardExtras} more", t.Muted, null, line));
+        if (others.Count > 0)
+        {
+            lines.Add(new CardLine("Also working on", t.Muted, null, small, Font: SmallFont, GapBefore: S(8)));
+            foreach (var o in others.Take(MaxCardExtras))
+                lines.Add(new CardLine(o.Title, t.Fore, o.Url ?? _snapshot?.BoardUrl, line, Dot: Avatars.StatusColor(o.Status),
+                    Right: ShortRef(o).Split(' ').Last(), Tip: $"{o.Ref}\n{o.Title}"));
+            if (others.Count > MaxCardExtras)
+                lines.Add(new CardLine($"+{others.Count - MaxCardExtras} more", t.Muted, null, small, Font: SmallFont));
+        }
         return lines;
     }
+
+    private static string Capitalise(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
 
     private void FillCard(Person p)
     {
@@ -344,9 +489,10 @@ public sealed class PopupForm : Form
         var y = S(10);
         foreach (var l in CardLines(p))
         {
+            y += l.GapBefore;
             var row = new RowControl
             {
-                Text = l.Text, TextColor = l.Color, Url = l.Url, Bold = l.IsHeader, Font = Font,
+                Text = l.Text, TextColor = l.Color, Url = l.Url, Bold = l.IsHeader, Font = l.Font ?? Font, Wrap = l.Wrap,
                 BackColor = t.Card, Dot = l.Dot, RightText = l.Right, RightColor = t.Muted,
             };
             if (l.IsHeader)
@@ -363,7 +509,7 @@ public sealed class PopupForm : Form
             {
                 row.SetBounds(pad, y, w, l.Height);
             }
-            _tips.SetToolTip(row, l.Text);
+            _tips.SetToolTip(row, l.Tip ?? l.Text);
             _card.Controls.Add(row);
             y += l.Height;
         }
@@ -398,4 +544,10 @@ public sealed class PopupForm : Form
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint to, bool doAttach);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
 }

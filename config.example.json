@@ -1,6 +1,13 @@
 {
   // You can skip this file: right-click › Choose repo folder is enough for one repo.
   // Use "project", "repos" or both. Items are merged per person and de-duplicated by URL.
+
+  // Several GitHub accounts (e.g. school + personal)? Map each owner to a GitHub CLI login.
+  // Owners not listed use the default token. Add logins with: gh auth login -s read:project,read:org
+  "accounts": {
+    // "my-school-org": "my-school-login",
+    // "my-personal-login": "my-personal-login"
+  },
   "project": {
     "ownerType": "organization",   // "organization" or "user"
     "owner": "my-org",

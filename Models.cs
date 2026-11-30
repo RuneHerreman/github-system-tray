@@ -69,6 +69,13 @@ public sealed record CiInfo(
     public string ActionsUrl => $"{RepoUrl}/actions";
 }
 
+/// <summary>What the last change check saw. Replace it when the view changes.</summary>
+public sealed class ChangeTracker
+{
+    public Dictionary<string, string> Etags { get; } = [];
+    public string? BoardStamp { get; set; }
+}
+
 public sealed record ReviewRequest(string Repo, int Number, string Title, string Url, string? Author);
 
 public sealed record Snapshot(
@@ -78,7 +85,8 @@ public sealed record Snapshot(
     CiInfo? Ci,
     IReadOnlyList<ReviewRequest> Reviews,
     string? Viewer,
-    DateTime FetchedAt)
+    DateTime FetchedAt,
+    IReadOnlyList<string> Warnings)
 {
     public int ActiveCount => People.SelectMany(p => p.Items).Select(i => i.Key).Distinct().Count();
     public int ActivePeople => People.Count(p => !p.IsUnassigned && p.Items.Count > 0);

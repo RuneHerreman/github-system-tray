@@ -158,10 +158,17 @@ public sealed class RowControl : Control
             rightWidth += 8;
         }
 
-        using var font = Bold || (_hover && Url is not null) ? new Font(Font, (Bold ? FontStyle.Bold : 0) | (_hover ? FontStyle.Underline : 0)) : null;
-        TextRenderer.DrawText(g, Text, font ?? Font, new Rectangle(x, 0, Math.Max(0, Width - x - rightWidth), Height), TextColor,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        var style = Font.Style | (Bold ? FontStyle.Bold : 0) | (_hover && Url is not null ? FontStyle.Underline : 0);
+        using var font = style != Font.Style ? new Font(Font, style) : null;
+        var flags = Wrap
+            ? TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl
+            : TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+        var top = Wrap ? 2 : 0;
+        TextRenderer.DrawText(g, Text, font ?? Font, new Rectangle(x, top, Math.Max(0, Width - x - rightWidth), Height - top), TextColor, flags);
     }
+
+    /// <summary>Wrap onto as many lines as the height allows (last one ellipsised) instead of one line.</summary>
+    public bool Wrap { get; set; }
 }
 
 /// <summary>Small rounded badge, e.g. "In progress · 2d".</summary>
@@ -183,7 +190,9 @@ public sealed class PillControl : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        g.Clear(Parent?.BackColor ?? BackColor);
+        // Corners take the colour of whatever the pill sits on (set BackColor to it). Using the parent
+        // control's colour here gave a dark ring when the pill sat on the hover card.
+        g.Clear(BackColor);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         using (var path = Rounded(new RectangleF(0, 0, Width - 1, Height - 1), (Height - 1) / 2f))
         using (var b = new SolidBrush(Fill))

@@ -22,6 +22,8 @@ public sealed class TaskbarPill : Form
     private bool _hasError;
     private bool _hover;
     private Size _size;
+    private int _taskbarHeight;
+    private int _fullscreenTicks;
 
     /// <summary>Raised with the pill's top-centre point (screen coordinates).</summary>
     public event Action<Point>? Clicked;
@@ -65,10 +67,25 @@ public sealed class TaskbarPill : Form
         _timer.Start();
     }
 
+    /// <summary>
+    /// Make the taskbar our owner, so Windows always keeps us above it. WinForms replaces the owner from
+    /// CreateParams with its own hidden window for ShowInTaskbar=false forms, so it's set directly here
+    /// and re-checked on every tick. Without it the pill is drawn but clicks fall through to the taskbar.
+    /// </summary>
+    private void EnsureOwnedByTaskbar()
+    {
+        if (_taskbar == IntPtr.Zero || GetWindow(Handle, 4 /* GW_OWNER */) == _taskbar) return;
+        SetWindowLongPtr(Handle, -8 /* GWLP_HWNDPARENT */, _taskbar);
+        SetWindowPos(Handle, new IntPtr(-1) /* HWND_TOPMOST */, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 /* NOSIZE|NOMOVE|NOACTIVATE */);
+    }
+
+    private readonly ToolTip _tip = new() { ShowAlways = true, InitialDelay = 400 }; // ShowAlways: we never get activated
+
     public void SetData(Snapshot? snapshot, bool hasError)
     {
         _snapshot = snapshot;
         _hasError = hasError;
+        _tip.SetToolTip(this, Describe());
         Render();
         Reposition();
     }
@@ -96,15 +113,23 @@ public sealed class TaskbarPill : Form
         var screen = Screen.FromHandle(_taskbar).Bounds;
         var horizontal = tb.Right - tb.Left > tb.Bottom - tb.Top;
         var autoHidden = tb.Top >= screen.Bottom - 3 || tb.Bottom <= screen.Top + 3;
-        var fullscreen = SHQueryUserNotificationState(out var qs) == 0 && qs is 2 or 3 or 4; // busy / D3D fullscreen / presentation
+        // Two ticks in a row (~2 s), so windows passing through (e.g. while a snip finishes) don't flicker us away.
+        _fullscreenTicks = IsFullscreenAppActive(screen) ? _fullscreenTicks + 1 : 0;
+        var fullscreen = _fullscreenTicks >= 2;
         if (!horizontal || autoHidden || fullscreen)
         {
             if (Visible) Hide();
             return;
         }
 
-        if (_size.IsEmpty) Render();
+        EnsureOwnedByTaskbar();
         var height = tb.Bottom - tb.Top;
+        if (height != _taskbarHeight)
+        {
+            _taskbarHeight = height; // e.g. after a DPI or taskbar-size change
+            Render();
+        }
+        if (_size.IsEmpty) Render();
         var notify = FindWindowEx(_taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
         var rightEdge = notify != IntPtr.Zero && GetWindowRect(notify, out var nr) ? nr.Left : tb.Right - Scale(300);
         var x = rightEdge - _size.Width - Scale(6);
@@ -120,61 +145,128 @@ public sealed class TaskbarPill : Form
 
     private int Scale(int px) => (int)Math.Round(px * DeviceDpi / 96.0);
 
+    /// <summary>Hover text that spells out what the faces, the number and the dot mean.</summary>
+    private string Describe()
+    {
+        if (_snapshot is not { } s) return _hasError ? "GhTray: couldn't load. Click for details." : "GhTray: loading…";
+        var items = s.ActiveCount;
+        var lines = new List<string>
+        {
+            s.Title,
+            $"{items} item{(items == 1 ? "" : "s")} in progress or review · {s.ActivePeople} {(s.ActivePeople == 1 ? "person" : "people")}",
+        };
+        if (s.Ci is { } ci)
+            lines.Add($"{ci.DefaultBranch}: " + ci.MainState switch
+            {
+                CheckState.Success => "checks passing",
+                CheckState.Failure => "checks failing",
+                CheckState.Pending => "checks running",
+                _ => "no checks",
+            });
+        if (s.Reviews.Count > 0) lines.Add($"{s.Reviews.Count} review{(s.Reviews.Count == 1 ? "" : "s")} waiting on you");
+        return string.Join("\n", lines);
+    }
+
+    /// <summary>
+    /// True for games, videos and presentations, where the pill shouldn't float on top.
+    /// Windows also reports "busy" while a screenshot overlay is up (PrtScn), so for that state we
+    /// additionally require a foreground window that covers the whole screen and isn't a capture tool.
+    /// </summary>
+    private bool IsFullscreenAppActive(Rectangle screen)
+    {
+        var fg = GetForegroundWindow();
+        if (ScreenCapture.IsCaptureWindow(fg) || ScreenCapture.RecentlyActive(TimeSpan.FromSeconds(4))) return false;
+        if (SHQueryUserNotificationState(out var qs) != 0) return false;
+        if (qs is 3 or 4) return true; // QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE
+        if (qs != 2) return false;     // QUNS_BUSY
+        // the desktop window also covers the whole screen; it's never a full-screen app
+        if (fg == IntPtr.Zero || fg == Handle || ScreenCapture.IsShellWindow(fg)) return false;
+        return GetWindowRect(fg, out var r)
+               && r.Left <= screen.Left && r.Top <= screen.Top && r.Right >= screen.Right && r.Bottom >= screen.Bottom;
+    }
+
     // ================================================================ drawing
 
     private void Render()
     {
         if (IsDisposed || !IsHandleCreated) return;
 
+        // Styled like a Windows 11 taskbar button: same height (taskbar - 8px), small corner radius,
+        // a faint translucent fill that brightens on hover, stacked faces with transparent cut-out rings,
+        // a semibold count, and CI as a small coloured icon.
         var light = SystemUsesLightTheme();
-        var h = Scale(30);
-        var pad = Scale(4);
-        var face = h - 2 * pad;
-        var overlap = (int)(face * 0.32);
+        var h = Math.Max(Scale(28), (_taskbarHeight > 0 ? _taskbarHeight : Scale(48)) - 2 * Scale(4));
+        var face = Math.Min(Scale(24), h - Scale(8)); // same size as native taskbar icons
+        var pad = (h - face) / 2;
+        var ring = Math.Max(2, Scale(2));
+        var overlap = -Scale(5); // negative = a gap: faces sit side by side, not stacked
+        var gap = Scale(7);
 
         var people = _snapshot?.People ?? [];
         var shown = people.Where(p => !p.IsUnassigned && p.Items.Count > 0).Take(MaxFaces).ToList();
         if (shown.Count == 0) shown = people.Where(p => !p.IsUnassigned).Take(MaxFaces).ToList();
         var count = _snapshot is null ? (_hasError ? "!" : "…") : _snapshot.ActiveCount.ToString();
 
-        using var font = new Font("Segoe UI", h * 0.42f, FontStyle.Regular, GraphicsUnit.Pixel);
-        var textWidth = (int)Math.Ceiling(TextRenderer.MeasureText(count, font, Size.Empty, TextFormatFlags.NoPadding).Width * 1.05);
-        var dot = Scale(8);
+        using var countFont = new Font("Segoe UI Semibold", Scale(14), FontStyle.Regular, GraphicsUnit.Pixel);
+        // The count is drawn as an outline path and centred on its real glyph bounds: centring by the font's
+        // line box leaves digits visibly off-centre (Segoe UI has extra space above and below).
+        using var countPath = new GraphicsPath();
+        countPath.AddString(count, countFont.FontFamily, (int)FontStyle.Regular, countFont.Size, PointF.Empty, StringFormat.GenericTypographic);
+        var glyphs = countPath.GetBounds();
+        var textWidth = glyphs.Width;
+        var ci = Scale(9);
         var facesWidth = shown.Count == 0 ? 0 : face + (shown.Count - 1) * (face - overlap);
-        var width = pad + facesWidth + (facesWidth > 0 ? Scale(8) : Scale(6)) + textWidth + Scale(8) + dot + Scale(10);
+        var left = Scale(10);
+        var width = (int)Math.Ceiling(left + facesWidth + (facesWidth > 0 ? gap : 0) + textWidth + gap + ci + Scale(11));
         _size = new Size(width, h);
 
         using var bmp = new Bitmap(width, h, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.AntiAlias; // ClearType can't blend onto a transparent bitmap
             g.Clear(Color.Transparent);
 
+            // Invisible until hovered, like native taskbar buttons. Alpha 1 rather than 0: fully
+            // transparent pixels of a layered window don't receive clicks.
             var bg = light
-                ? Color.FromArgb(_hover ? 250 : 225, _hover ? 255 : 250, _hover ? 255 : 250, _hover ? 255 : 250)
-                : Color.FromArgb(_hover ? 250 : 230, _hover ? 58 : 45, _hover ? 58 : 45, _hover ? 58 : 45);
-            using (var path = PillControl.Rounded(new RectangleF(0, 0, width - 1, h - 1), (h - 1) / 2f))
+                ? Color.FromArgb(_hover ? 22 : 1, 0, 0, 0)
+                : Color.FromArgb(_hover ? 26 : 1, 255, 255, 255);
+            using (var path = PillControl.Rounded(new RectangleF(0.5f, 0.5f, width - 1, h - 1), Scale(6)))
             using (var b = new SolidBrush(bg))
                 g.FillPath(b, path);
 
-            // faces, drawn right-to-left so the first one sits on top
+            // Faces side by side, each with its status dot (which punches a transparent ring into the face).
             for (var i = shown.Count - 1; i >= 0; i--)
             {
-                var fx = pad + i * (face - overlap);
-                var ring = Scale(2);
-                using (var b = new SolidBrush(bg)) g.FillEllipse(b, fx - ring / 2f, pad - ring / 2f, face + ring, face + ring);
-                Avatars.DrawFace(g, new RectangleF(fx + ring / 2f, pad + ring / 2f, face - ring, face - ring), shown[i].Login, shown[i].AvatarUrl);
+                var r = new RectangleF(left + i * (face - overlap), pad, face, face);
+                Avatars.DrawFace(g, r, shown[i].Login, shown[i].AvatarUrl);
+
+                // status dot, same colours as the flyout (in progress / in review / blocked / idle)
+                var d = face * 0.38f;
+                var dot = new RectangleF(r.Right - d * 0.8f, r.Bottom - d * 0.8f, d, d);
+                g.CompositingMode = CompositingMode.SourceCopy;
+                using (var clear = new SolidBrush(Color.Transparent))
+                    g.FillEllipse(clear, RectangleF.Inflate(dot, ring * 0.75f, ring * 0.75f));
+                g.CompositingMode = CompositingMode.SourceOver;
+                using (var b = new SolidBrush(Avatars.StatusColor(shown[i].Status)))
+                    g.FillEllipse(b, dot);
             }
 
-            var tx = pad + facesWidth + (facesWidth > 0 ? Scale(8) : Scale(6));
-            using (var fg = new SolidBrush(light ? Color.FromArgb(25, 25, 25) : Color.FromArgb(235, 235, 235)))
-            using (var sf = new StringFormat { LineAlignment = StringAlignment.Center })
-                g.DrawString(count, font, fg, new RectangleF(tx, 0, textWidth + Scale(4), h), sf);
+            var tx = left + facesWidth + (facesWidth > 0 ? gap : 0);
+            using (var fg = new SolidBrush(light ? Color.FromArgb(28, 28, 28) : Color.FromArgb(240, 240, 240)))
+            using (var m = new Matrix())
+            {
+                m.Translate(tx - glyphs.X, (h - glyphs.Height) / 2f - glyphs.Y);
+                countPath.Transform(m);
+                g.FillPath(fg, countPath);
+            }
 
-            var ciColor = _hasError ? Color.FromArgb(248, 81, 73) : Avatars.CheckColor(_snapshot?.Ci?.MainState ?? CheckState.None);
-            using (var b = new SolidBrush(ciColor))
-                g.FillEllipse(b, tx + textWidth + Scale(8), (h - dot) / 2f, dot, dot);
+            // CI on the default branch: green passing, red failing, amber running, grey no checks / can't load
+            var state = _snapshot?.Ci?.MainState ?? CheckState.None;
+            using (var b = new SolidBrush(_hasError ? Color.FromArgb(210, 153, 34) : Avatars.CheckColor(state)))
+                g.FillEllipse(b, tx + textWidth + gap, (h - ci) / 2f, ci, ci);
         }
 
         Size = _size;
@@ -219,7 +311,11 @@ public sealed class TaskbarPill : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _timer.Dispose();
+        if (disposing)
+        {
+            _timer.Dispose();
+            _tip.Dispose();
+        }
         base.Dispose(disposing);
     }
 
@@ -235,6 +331,10 @@ public sealed class TaskbarPill : Form
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string? name);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern IntPtr SetWindowLongPtr(IntPtr h, int index, IntPtr value);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("shell32.dll")] private static extern int SHQueryUserNotificationState(out int state);
     [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr h);

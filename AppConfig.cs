@@ -14,6 +14,24 @@ public sealed class AppConfig
     public int PollMinutes { get; set; } = 3;
     public string? Token { get; set; }
 
+    /// <summary>Saved views (made in the Settings window). One is active at a time; the tray menu switches.</summary>
+    public List<ViewConfig> Views { get; set; } = [];
+
+    /// <summary>Name of the view this config was resolved from (null for a config without views).</summary>
+    public string? Name { get; set; }
+
+    /// <summary>GitHub CLI login used for everything not covered by <see cref="Accounts"/>. Null = default token.</summary>
+    public string? Account { get; set; }
+
+    /// <summary>
+    /// Which GitHub CLI login to use per owner (org or user), e.g. { "my-school-org": "school-login" }.
+    /// Owners not listed use the default token (GITHUB_TOKEN, config token, or gh's active account).
+    /// </summary>
+    public Dictionary<string, string> Accounts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public string? AccountFor(string? owner) =>
+        owner is not null && Accounts.TryGetValue(owner, out var login) && !string.IsNullOrWhiteSpace(login) ? login.Trim() : null;
+
     public static string FilePath => Path.Combine(AppContext.BaseDirectory, "config.json");
 
     internal static readonly JsonSerializerOptions JsonOptions = new()
@@ -23,31 +41,76 @@ public sealed class AppConfig
         AllowTrailingCommas = true,
     };
 
-    /// <param name="folderRepo">owner/name detected from the chosen repo folder, if any.</param>
-    public static AppConfig Load(string? folderRepo)
+    /// <summary>Reads config.json as written, without picking a view or validating. Null if there is none.</summary>
+    public static AppConfig? ReadFile()
     {
-        AppConfig cfg;
-        if (!File.Exists(FilePath))
+        if (!File.Exists(FilePath)) return null;
+        try
+        {
+            var cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(FilePath), JsonOptions)
+                      ?? throw new ConfigException("config.json is empty.");
+            cfg.Ci ??= new CiOptions();
+            cfg.Notifications ??= new NotificationOptions();
+            cfg.Views ??= [];
+            cfg.Accounts = new Dictionary<string, string>(cfg.Accounts ?? [], StringComparer.OrdinalIgnoreCase);
+            return cfg;
+        }
+        catch (JsonException ex)
+        {
+            throw new ConfigException($"config.json is not valid JSON: {ex.Message}");
+        }
+    }
+
+    /// <summary>Writes views + general settings (used by the Settings window). Comments in the file are not kept.</summary>
+    public static void Save(List<ViewConfig> views, NotificationOptions notifications, int pollMinutes, AppConfig? previous)
+    {
+        var file = new SavedConfig
+        {
+            Views = views,
+            Notifications = notifications,
+            PollMinutes = pollMinutes,
+            Token = string.IsNullOrWhiteSpace(previous?.Token) ? null : previous.Token,
+            Accounts = previous?.Accounts is { Count: > 0 } a ? a : null,
+        };
+        var json = JsonSerializer.Serialize(file, new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+        });
+        File.WriteAllText(FilePath, json + Environment.NewLine);
+    }
+
+    private sealed class SavedConfig
+    {
+        public List<ViewConfig> Views { get; set; } = [];
+        public NotificationOptions? Notifications { get; set; }
+        public int PollMinutes { get; set; }
+        public string? Token { get; set; }
+        public Dictionary<string, string>? Accounts { get; set; }
+    }
+
+    /// <param name="folderRepo">owner/name detected from the chosen repo folder, if any.</param>
+    /// <param name="viewName">Active view; the first view if null or not found.</param>
+    public static AppConfig Load(string? folderRepo, string? viewName = null)
+    {
+        var cfg = ReadFile();
+        if (cfg is null)
         {
             if (folderRepo is null)
-                throw new ConfigException("No config.json and no repo folder. Right-click › Choose repo folder, or Edit config.");
-            cfg = new AppConfig(); // a repo folder alone is enough
-        }
-        else
-        {
-            try
-            {
-                cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(FilePath), JsonOptions)
-                      ?? throw new ConfigException("config.json is empty.");
-            }
-            catch (JsonException ex)
-            {
-                throw new ConfigException($"config.json is not valid JSON: {ex.Message}");
-            }
+                throw new ConfigException("Nothing to show yet. Right-click › Settings… to pick a repo or project.");
+            cfg = new AppConfig { Ci = new(), Notifications = new() }; // a repo folder alone is enough
         }
 
-        cfg.Ci ??= new CiOptions();
-        cfg.Notifications ??= new NotificationOptions();
+        if (cfg.Views.Count > 0)
+        {
+            var v = cfg.Views.FirstOrDefault(x => string.Equals(x.Name, viewName, StringComparison.OrdinalIgnoreCase)) ?? cfg.Views[0];
+            cfg.Name = v.Name;
+            cfg.Account = string.IsNullOrWhiteSpace(v.Account) ? null : v.Account.Trim();
+            cfg.Project = v.Project;
+            cfg.Repos = v.Repos;
+            cfg.Ci = v.Ci ?? new CiOptions();
+        }
 
         if (folderRepo is not null)
         {
@@ -101,6 +164,16 @@ public sealed class AppConfig
         using var reader = new StreamReader(s);
         return reader.ReadToEnd();
     }
+}
+
+/// <summary>A named selection: one account, an optional board, and repositories.</summary>
+public sealed class ViewConfig
+{
+    public string Name { get; set; } = "";
+    public string? Account { get; set; }
+    public ProjectSource? Project { get; set; }
+    public RepoSource? Repos { get; set; }
+    public CiOptions? Ci { get; set; }
 }
 
 public sealed class ProjectSource

@@ -10,6 +10,7 @@ namespace GhTray;
 public sealed class AppState
 {
     public string? RepoFolder { get; set; }
+    public string? ActiveView { get; set; }
     public bool ShowPill { get; set; } = true; // right-click › Show on taskbar turns it off
 
     private static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GhTray");
