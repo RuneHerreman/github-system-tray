@@ -1,68 +1,225 @@
 # GhTray
 
-A small Windows tray app that shows **who's working on what** on GitHub, and whether CI is green.
+GhTray is a small Windows app. It shows the GitHub work of your team and the CI status of your repository.
 
-- **Taskbar pill:** stacked faces of the people with active work, the number of active items, and a CI dot. It docks just left of the notification area.
-- **Tray icon:** the same count in a circle. Its ring is the CI state of the default branch (green, red, or amber while running).
-- **Flyout:** opens when you click either one.
-  - **Faces:** one per contributor, with a status dot: in progress, in review, blocked, or nothing active.
-  - **Hover card:** hover a face to see that person's issue, branch, linked PR and its checks, plus any other items. Click a face to open their main item.
-  - **Review requests:** PRs waiting for your review.
-  - **CI/CD:** the default branch's state, your current branch's latest run, recent workflow runs, and the last production deploy ("3 commits behind").
-- **Toasts:** when the default branch goes red, and when someone requests your review. Click the toast to open the run or the PR.
-- **Pin** (header icon): keeps the flyout open while you click elsewhere, for example to take a screenshot.
+GhTray shows its data in two locations on the taskbar:
 
-## How it stays up to date
+- **The pill.** The pill is a small panel to the left of the notification area. It shows the faces of the people with active work, the number of active items, and a CI dot.
+- **The tray icon.** The tray icon is a round badge in the notification area. It shows the number of active items. The color of its ring shows the CI status.
 
-Every 15 seconds GhTray does a cheap change check rather than a full reload:
+Click the pill or the tray icon to open the **flyout**. The flyout shows each person, their issue or pull request (PR), the checks, and the CI runs.
 
-- **Each repo:** conditional requests (ETags) on recently updated issues and PRs, workflow runs, and default-branch commits. When nothing changed, GitHub answers "304 Not Modified", and those answers don't count against your rate limit.
-- **The board:** its `updatedAt` stamp, which moves whenever any item changes (1 GraphQL point).
+---
 
-Only when something changed does it do a full refresh, so updates usually show within 15–30 seconds. A full refresh also runs every `pollMinutes` as a fallback. GitHub webhooks would be instant, but they need a public server, which a desktop app doesn't have.
+## Getting started
 
-## Where the data comes from
+Do these steps one time on a new computer.
 
-| Source | Who shows up, and with which status |
+### Step 1: Make sure that you have the necessary items
+
+You must have:
+
+- Windows 10 or Windows 11.
+- A GitHub account.
+- Access to the repositories or the project board that you want to see.
+
+### Step 2: Install the tools
+
+GhTray uses the GitHub CLI to get access to GitHub. You also need the .NET SDK to build GhTray.
+
+1. Open PowerShell.
+2. Install the GitHub CLI:
+
+   ```powershell
+   winget install --id GitHub.cli
+   ```
+
+3. Install the .NET 8 SDK:
+
+   ```powershell
+   winget install --id Microsoft.DotNet.SDK.8
+   ```
+
+4. Close PowerShell and open it again. This makes the new commands available.
+
+### Step 3: Sign in to GitHub
+
+1. Sign in with the GitHub CLI:
+
+   ```powershell
+   gh auth login -s read:project,read:org
+   ```
+
+2. Follow the instructions on the screen. Select **GitHub.com** and **Login with a web browser**.
+3. If your organization uses single sign-on (SSO), the browser asks you to authorize it. Authorize it.
+
+> **Note:** The `read:project` scope gives access to project boards. The `read:org` scope gives access to boards of an organization. The `repo` scope is included by default.
+
+If you have more than one GitHub account (for example, school and personal), do step 3 one time for each account.
+
+### Step 4: Get the code and build the app
+
+1. Clone the repository:
+
+   ```powershell
+   git clone https://github.com/RuneHerreman/github-system-tray.git
+   cd github-system-tray
+   ```
+
+2. Build the app:
+
+   ```powershell
+   dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
+   ```
+
+The build makes one file: `publish\GhTray.exe`. The file is approximately 68 MB. It does not need an installed .NET runtime.
+
+### Step 5: Start the app
+
+1. Start the app:
+
+   ```powershell
+   .\publish\GhTray.exe
+   ```
+
+2. The **GhTray settings** window opens automatically on the first start.
+
+### Step 6: Select what to show
+
+The settings use **views**. A view is a set of one account, one optional project board, and one or more repositories.
+
+1. In **Account**, select your GitHub account.
+2. In **Board**, select a project board. If you do not use a board, select **(no board)**.
+3. In **Active columns**, select the board columns that show active work. For example, select "In progress" and "In review".
+4. In **Repositories**, select one or more repositories. The first repository that you select shows the CI/CD data.
+5. In **Name**, type a name for the view.
+6. Click **Save**.
+
+The pill and the tray icon show data after some seconds.
+
+### Step 7: Make the tray icon always visible
+
+Windows 11 puts new tray icons in the overflow menu (the **^** arrow).
+
+1. Click the **^** arrow on the taskbar.
+2. Drag the GhTray icon to the taskbar.
+
+You can also go to **Settings › Personalization › Taskbar › Other system tray icons**. Set **GhTray** to **On**.
+
+### Step 8: Start GhTray with Windows (optional)
+
+1. Right-click the tray icon.
+2. Click **Start with Windows**.
+
+---
+
+## Use the app
+
+### The pill
+
+- Each face shows one person. The small dot on the face shows the status of the person:
+
+  | Dot color | Status |
+  |---|---|
+  | Green | In progress |
+  | Purple | In review |
+  | Red | Blocked |
+  | Grey | No active item |
+
+- The number shows the quantity of active items (issues and PRs in an active column).
+- The dot on the right shows the CI status of the default branch:
+
+  | Dot color | CI status |
+  |---|---|
+  | Green | The checks passed. |
+  | Red | The checks failed. |
+  | Amber | The checks are running. |
+  | Grey | There are no checks. |
+
+- Hold the pointer on the pill to see a description.
+- Click the pill to open the flyout.
+
+### The flyout
+
+- **Faces:** Hold the pointer on a face to see the work of that person. Click a face to open the main item of that person.
+- **Card:** The card shows the issue title, the repository and the issue number, the PR checks, and other items of the person.
+- **Waiting for your review:** This list shows the PRs that ask for your review.
+- **CI/CD:** This section shows the status of the default branch, your current branch, the last workflow runs, and the last deployment.
+- **Pin icon:** Click the pin to keep the flyout open. Then you can click other windows or make a screenshot.
+- **Refresh icon:** Click it to get new data immediately.
+- Push **Esc** or click outside the flyout to close it.
+
+### The menu
+
+Right-click the tray icon to open the menu:
+
+| Menu item | Function |
 |---|---|
-| **Repo folder** (right-click › *Choose repo folder…*) | A local clone. The app reads its `origin` remote and the checked-out branch, and refreshes when you switch branches. This repo also gets the CI/CD section. |
-| **`repos`** in `config.json` | Open PRs go under their assignees, or the author if there are none. A draft PR means *in progress*, otherwise *in review*. Assigned open issues are *in progress*, or *in review* once they have a linked open PR. A `blocked` label means *blocked*. People who committed to the default branch recently show as grey faces. |
-| **`project`** in `config.json` | A Projects v2 board. Items in the `activeStatuses` columns are shown. A column name with "review" or "block" sets the dot colour. |
+| Refresh now | Gets new data immediately. |
+| Open project in browser | Opens the board (or the repository) on GitHub. |
+| View › | Changes to a different view. |
+| Settings… | Opens the settings window. |
+| Choose repo folder… | Adds a local clone to the active view. GhTray also shows the CI of your current branch. |
+| Forget repo folder | Removes the local clone from the view. |
+| Show on taskbar | Shows or hides the pill. |
+| Start with Windows | Starts GhTray when you sign in to Windows. |
+| Exit | Stops GhTray. |
 
-You can mix the sources. Items are merged per person and de-duplicated by URL, and the board's status wins.
+### Notifications
 
-## Setup
+GhTray shows a Windows notification when:
 
-### 1. Token
+- The checks on the default branch fail.
+- A person asks for your review.
 
-The token is looked up in this order: the `GITHUB_TOKEN` environment variable, `GH_TOKEN`, `"token"` in `config.json`, then the GitHub CLI (`gh auth token`) if you're logged in.
+Click the notification to open the run or the PR. You can disable the notifications in the settings window.
 
-Scopes:
+---
 
-- `repo` (private repos, Actions runs)
-- `read:project` (boards)
-- `read:org` (org boards)
+## How GhTray gets the data
 
-To add the board scope to your `gh` login:
+### Statuses
 
-```powershell
-gh auth refresh -s read:project
-```
+| Source | Status rules |
+|---|---|
+| Project board | The column of the item gives the status. A column name with "review" gives "In review". A column name with "block" gives "Blocked". |
+| Pull request | A draft PR is "In progress". An open PR is "In review". The PR shows under its assignees. If it has no assignees, it shows under its author. |
+| Issue | An assigned issue is "In progress". If the issue has a linked open PR, it is "In review". |
+| Label | An item with the label `blocked` is "Blocked". |
+| Commits | A person who committed to the default branch in the last 14 days shows with a grey dot. |
 
-**More than one account**, for example school and personal: log both into the GitHub CLI with `gh auth login`. Each view (see below) picks which login it uses. GhTray asks `gh auth token --user <login>` and never switches your active `gh` account.
+If an item is on the board and in a repository, GhTray shows it one time. The status from the board has priority.
 
-### 2. Pick what to watch: Settings
+### Updates
 
-Right-click › **Settings…**. It also opens by itself on first run. Settings work with **views**. A view is:
+GhTray does a quick check for changes every 15 seconds:
 
-- **Account:** one of your GitHub CLI logins.
-- **Board:** optional. Pick from every board that account can see, then tick which **columns** count as active. The columns are read from the board itself.
-- **Repositories:** pick from the account's repos (filterable), or type any `owner/name`. The first repo you check gets the CI/CD section.
-- **Deploy environment:** the GitHub environment used for the "N commits behind" line.
+- For each repository, it asks GitHub if the issues, PRs, workflow runs, or commits changed. If there is no change, GitHub sends "304 Not Modified". These answers do not count against your rate limit.
+- For the board, it reads the time of the last change.
 
-Make one view per context, for example "School project" and "Personal". Switch between them with right-click › **View**. Only the active view's sources are fetched, so people from one view never show up in another.
+When GhTray finds a change, it gets all the data again. Usually, changes show in 15 to 30 seconds. GhTray also gets all the data every `pollMinutes` minutes.
 
-Settings saves to `config.json` next to the exe, and the app reloads it right away. You can still edit the file by hand. Note that saving from the window drops comments, and every key has a default:
+---
+
+## Multiple accounts
+
+You can use more than one GitHub account. For example, use one account for school and one account for personal work.
+
+1. Sign in to each account with the GitHub CLI (see step 3).
+2. Make one view for each account in the settings window.
+3. Use **View ›** in the menu to change between the views.
+
+GhTray does not change the active account of the GitHub CLI.
+
+---
+
+## Configuration file
+
+The settings window saves the data in `config.json`. This file is in the same folder as `GhTray.exe`. You can also change the file with a text editor.
+
+> **Caution:** The settings window removes the comments from `config.json` when you save.
+
+Example:
 
 ```jsonc
 {
@@ -80,49 +237,47 @@ Settings saves to `config.json` next to the exe, and the app reloads it right aw
 }
 ```
 
-An older config without `views` (a top-level `project`/`repos`, plus an optional `accounts` owner → login map) still works. Settings turns it into one view the first time you save.
+| Key | Function | Default |
+|---|---|---|
+| `account` | The GitHub CLI account for the view. | The active account |
+| `project.activeStatuses` | The board columns that show active work. | In Progress, In Review, Blocked |
+| `repos.names` | The repositories. The first one shows the CI/CD data. | (none) |
+| `repos.commitDays` | People who committed in this number of days show with a grey dot. | 14 |
+| `repos.blockedLabels` | Labels that give the status "Blocked". | blocked |
+| `ci.deployEnvironment` | The GitHub environment for the deployment line. Use `""` to hide the line. | production |
+| `pollMinutes` | The time between two full updates. | 3 |
 
-Each source is fetched on its own, so if one repo or board fails, it shows as a warning over the data that did load.
+GhTray keeps the active view, the repo folder, and the pill setting in `%LOCALAPPDATA%\GhTray\state.json`.
 
-The quickest way to watch a single repo is right-click › **Choose repo folder…** and pick a local clone. That repo is added to the active view and follows your checked-out branch.
+You can also use the `GITHUB_TOKEN` environment variable, `GH_TOKEN`, or the `"token"` key instead of the GitHub CLI.
 
-The app keeps the active view, the repo folder and the pill on/off setting in `%LOCALAPPDATA%\GhTray\state.json`.
+---
 
-## Menu
+## Troubleshooting
 
-Right-click the tray icon:
+| Problem | Solution |
+|---|---|
+| The flyout shows "Token is missing the read:project scope". | Make the account the active GitHub CLI account. Then run `gh auth refresh -s read:project`. |
+| The settings window shows no boards for an organization. | Authorize SSO for the organization. Run `gh auth refresh -s read:project,read:org`, then authorize in the browser. |
+| The settings window shows "No accounts in the GitHub CLI". | Run `gh auth login -s read:project,read:org`. Then click **Reload**. |
+| The flyout shows "Repository … not found". | Make sure that the account of the view has access to the repository. |
+| The tray icon is not visible. | Look in the overflow menu (the **^** arrow). Do step 7. |
+| The pill is not visible. | Right-click the tray icon. Make sure that **Show on taskbar** has a check mark. The pill hides when the taskbar is vertical, when it hides automatically, or when a full-screen app runs. |
+| The app stops unexpectedly. | Look in `%TEMP%\GhTray.log` for the error. |
 
-- Refresh now
-- Open in browser
-- **View ›** switch between your views
-- **Settings…**
-- Choose or forget the repo folder
-- **Show on taskbar** (the pill)
-- Start with Windows
-- Exit
+---
 
-## About the taskbar pill
+## About the pill
 
-Windows only gives tray icons a single square, and the old taskbar toolbars (deskbands) are gone in Windows 11. So the pill is a small separate window. The taskbar owns it, which keeps it above the taskbar, and it's placed next to `TrayNotifyWnd`. It hides itself:
+Windows gives each tray icon only one small square. Windows 11 does not support taskbar toolbars. Because of this, the pill is a separate small window on the taskbar. The taskbar is the owner of the pill, so the pill stays on top of the taskbar.
 
-- when the taskbar is auto-hidden or vertical
-- while a full-screen app or presentation runs
+The pill is not an official part of the taskbar. A large Windows update can move or hide it. The tray icon continues to work. You can hide the pill with **Show on taskbar** in the menu.
 
-It comes back after Explorer restarts. It isn't an official taskbar slot, though, so a big Windows taskbar update could move or hide it. The tray icon keeps working either way, and you can turn the pill off from the menu.
-
-## Build
-
-You need the .NET 8 SDK or newer.
-
-```powershell
-dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
-```
-
-This gives you `publish\GhTray.exe`, a single self-contained exe of about 68 MB with no console window. Unexpected crashes are logged to `%TEMP%\GhTray.log`.
+---
 
 ## Limits
 
-- Per repo, it reads the 50 most recently updated open PRs and 50 assigned issues, the last 100 default-branch commits in the `commitDays` window, and the 6 most recent workflow runs.
-- The flyout shows up to 21 faces. Active people come first.
-- The status badge can't say *how long* someone has been in a column, because GitHub doesn't record when an item moved. The card shows when the item was last updated instead.
-- If one configured repository fails, for example because of a typo or no access, the whole refresh reports that error. The last good data stays on screen.
+- For each repository, GhTray reads a maximum of 50 open PRs, 50 assigned issues, 100 commits, and 6 workflow runs.
+- The flyout shows a maximum of 21 faces. The pill shows a maximum of 4 faces. People with active work show first.
+- GitHub does not record when an item moved to a column. Because of this, GhTray cannot show how long a person works on an item. The card shows the time of the last change.
+- If one repository or board fails, GhTray shows a warning. The data from the other sources stays visible.
