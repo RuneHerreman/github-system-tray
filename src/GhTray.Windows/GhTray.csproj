@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <!-- Windows tray app (WinForms): tray icon, taskbar pill, flyout, settings window. -->
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
@@ -9,14 +10,13 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AssemblyName>GhTray</AssemblyName>
     <RootNamespace>GhTray</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.4.0</Version>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Embedded so "Edit config" can create a starter config.json even from the single-file exe. -->
-    <EmbeddedResource Include="config.example.json" LogicalName="config.example.json" />
+    <ProjectReference Include="..\GhTray.Core\GhTray.Core.csproj" />
   </ItemGroup>
 
 </Project>

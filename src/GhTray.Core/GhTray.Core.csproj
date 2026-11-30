@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Cross-platform: GitHub queries, views/config, change detection, notification rules. No UI. -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>GhTray</RootNamespace>
+    <AssemblyName>GhTray.Core</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="config.example.json" LogicalName="config.example.json" />
+  </ItemGroup>
+
+</Project>

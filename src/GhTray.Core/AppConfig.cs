@@ -32,9 +32,25 @@ public sealed class AppConfig
     public string? AccountFor(string? owner) =>
         owner is not null && Accounts.TryGetValue(owner, out var login) && !string.IsNullOrWhiteSpace(login) ? login.Trim() : null;
 
-    public static string FilePath => Path.Combine(AppContext.BaseDirectory, "config.json");
+    /// <summary>
+    /// GHTRAY_CONFIG if set; on Windows next to the exe; elsewhere $XDG_CONFIG_HOME/ghtray/config.json
+    /// (normally ~/.config/ghtray/config.json).
+    /// </summary>
+    public static string FilePath
+    {
+        get
+        {
+            if (Environment.GetEnvironmentVariable("GHTRAY_CONFIG") is { Length: > 0 } custom) return custom;
+            if (OperatingSystem.IsWindows()) return Path.Combine(AppContext.BaseDirectory, "config.json");
+            var xdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+            var root = string.IsNullOrEmpty(xdg)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config")
+                : xdg;
+            return Path.Combine(root, "ghtray", "config.json");
+        }
+    }
 
-    internal static readonly JsonSerializerOptions JsonOptions = new()
+    public static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
         ReadCommentHandling = JsonCommentHandling.Skip,
@@ -61,6 +77,25 @@ public sealed class AppConfig
         }
     }
 
+    /// <summary>The views to edit: the saved ones, or an old-style config (top-level project/repos) as a single view.</summary>
+    public List<ViewConfig> EditableViews()
+    {
+        var views = JsonSerializer.Deserialize<List<ViewConfig>>(JsonSerializer.Serialize(Views), JsonOptions) ?? [];
+        if (views.Count == 0 && (Project is not null || Repos is not null))
+        {
+            var owner = Project?.Owner ?? Repos?.Names.FirstOrDefault()?.Split('/')[0];
+            views.Add(new ViewConfig
+            {
+                Name = Project is { } p ? $"{p.Owner} #{p.Number}" : "Default",
+                Account = AccountFor(owner),
+                Project = Project,
+                Repos = Repos,
+                Ci = Ci,
+            });
+        }
+        return views;
+    }
+
     /// <summary>Writes views + general settings (used by the Settings window). Comments in the file are not kept.</summary>
     public static void Save(List<ViewConfig> views, NotificationOptions notifications, int pollMinutes, AppConfig? previous)
     {
@@ -78,6 +113,7 @@ public sealed class AppConfig
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
             DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
         });
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
         File.WriteAllText(FilePath, json + Environment.NewLine);
     }
 

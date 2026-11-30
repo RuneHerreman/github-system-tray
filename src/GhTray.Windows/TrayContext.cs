@@ -35,8 +35,7 @@ public sealed class TrayContext : ApplicationContext
     private RepoFolderInfo? _folder;
 
     // notification memory (null = first successful poll, which only seeds it)
-    private CiInfo? _lastCi;
-    private HashSet<string>? _knownReviews;
+    private readonly Notifier _notifier = new();
     private string? _toastUrl;
 
     public TrayContext()
@@ -200,31 +199,9 @@ public sealed class TrayContext : ApplicationContext
 
     private void Notify(AppConfig cfg, Snapshot snap)
     {
-        // main went red
-        if (snap.Ci is { } ci)
-        {
-            if (cfg.Notifications.MainFailed && _lastCi is { } prev && prev.Repo == ci.Repo
-                && prev.MainState != CheckState.Failure && ci.MainState == CheckState.Failure)
-            {
-                var who = ci.MainAuthor is null ? "" : $" by {ci.MainAuthor}";
-                var failedRun = ci.Runs.FirstOrDefault(r => r.Branch == ci.DefaultBranch && r.State == CheckState.Failure);
-                Toast($"{ci.Repo}: {ci.DefaultBranch} is failing", $"{ci.MainSha?[..7]}{who}: {ci.MainHeadline}", failedRun?.Url ?? ci.ActionsUrl, ToolTipIcon.Error);
-            }
-            _lastCi = ci;
-        }
-
-        // review requested
-        var current = snap.Reviews.Select(r => r.Url).ToHashSet();
-        if (_knownReviews is not null && cfg.Notifications.ReviewRequested)
-        {
-            var fresh = snap.Reviews.Where(r => !_knownReviews.Contains(r.Url)).ToList();
-            if (fresh.Count == 1)
-                Toast("Review requested", $"{fresh[0].Repo}#{fresh[0].Number} {fresh[0].Title}{(fresh[0].Author is { } a ? $" (by {a})" : "")}", fresh[0].Url, ToolTipIcon.Info);
-            else if (fresh.Count > 1)
-                Toast($"{fresh.Count} new review requests", string.Join("\n", fresh.Take(3).Select(r => $"{r.Repo}#{r.Number} {r.Title}")),
-                    "https://github.com/pulls/review-requested", ToolTipIcon.Info);
-        }
-        _knownReviews = current;
+        // Only the latest toast is shown: Windows balloon tips replace each other anyway.
+        foreach (var t in _notifier.Check(cfg, snap))
+            Toast(t.Title, t.Text, t.Url, t.IsError ? ToolTipIcon.Error : ToolTipIcon.Info);
     }
 
     private void Toast(string title, string text, string? url, ToolTipIcon icon)
@@ -345,7 +322,7 @@ public sealed class TrayContext : ApplicationContext
     {
         _state.RepoFolder = folder;
         _state.Save();
-        _lastCi = null; // different repo: don't toast about the switch
+        _notifier.Reset(); // different repo: don't toast about the switch
         _ = RefreshAsync();
     }
 
@@ -384,8 +361,7 @@ public sealed class TrayContext : ApplicationContext
         {
             _state.ActiveView = view; // the view you were editing becomes the one shown
             _state.Save();
-            _lastCi = null;
-            _knownReviews = null; // don't toast everything that's already waiting in the new view
+            _notifier.Reset(); // don't announce what's already waiting in the new view
             _ = RefreshAsync();
         };
         _settings.FormClosed += (_, _) => _settings = null;
@@ -420,8 +396,7 @@ public sealed class TrayContext : ApplicationContext
                 if (v == active) return;
                 _state.ActiveView = v.Name;
                 _state.Save();
-                _lastCi = null;
-                _knownReviews = null;
+                _notifier.Reset(); // don't announce what's already waiting in the new view
                 _last = null; // don't keep showing the other view's faces while loading
                 UpdateUi();
                 _ = RefreshAsync();

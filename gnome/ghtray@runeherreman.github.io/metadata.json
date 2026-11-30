@@ -1,0 +1,8 @@
+{
+  "uuid": "ghtray@runeherreman.github.io",
+  "name": "GhTray",
+  "description": "Who's working on what on GitHub, and whether CI is green, in the top bar. Needs the ghtray helper (see the project README).",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "url": "https://github.com/RuneHerreman/github-system-tray",
+  "version-name": "0.4.0"
+}

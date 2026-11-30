@@ -1,0 +1,127 @@
+/* ---- top bar ---- */
+.ghtray-panel {
+  spacing: 6px;
+}
+.ghtray-panel-faces {
+  spacing: 5px;
+}
+.ghtray-face-small {
+  width: 20px;
+  height: 20px;
+  border-radius: 10px;
+  background-size: cover;
+}
+.ghtray-face-large {
+  width: 36px;
+  height: 36px;
+  border-radius: 18px;
+  background-size: cover;
+}
+.ghtray-initials {
+  color: #ebebeb;
+  font-weight: bold;
+  font-size: 9pt;
+}
+.ghtray-count {
+  font-weight: bold;
+}
+.ghtray-ci {
+  width: 8px;
+  height: 8px;
+  border-radius: 4px;
+}
+
+/* status dot on a face */
+.ghtray-status-small {
+  width: 8px;
+  height: 8px;
+  border-radius: 4px;
+}
+.ghtray-status-large {
+  width: 11px;
+  height: 11px;
+  border-radius: 6px;
+}
+
+/* colours shared with the Windows app */
+.ghtray-inProgress { background-color: #3fb950; }
+.ghtray-inReview   { background-color: #a371f7; }
+.ghtray-blocked    { background-color: #f85149; }
+.ghtray-idle       { background-color: #6e7681; }
+.ghtray-success    { background-color: #3fb950; }
+.ghtray-failure    { background-color: #f85149; }
+.ghtray-pending    { background-color: #e3b341; }
+.ghtray-none       { background-color: #6e7681; }
+
+/* ---- dropdown ---- */
+.ghtray-menu {
+  min-width: 360px;
+  max-width: 400px;
+}
+.ghtray-header {
+  spacing: 2px;
+}
+.ghtray-title {
+  font-weight: bold;
+  font-size: 12pt;
+}
+.ghtray-muted {
+  color: #9a9a9a;
+  font-size: 9pt;
+}
+.ghtray-error {
+  color: #ff7b72;
+  font-size: 9pt;
+}
+.ghtray-faces {
+  padding: 2px 0;
+}
+.ghtray-face-button {
+  border-radius: 20px;
+  padding: 1px;
+  border: 2px solid transparent;
+}
+.ghtray-face-button:hover,
+.ghtray-face-button.ghtray-selected {
+  border-color: #6aa9ff;
+}
+.ghtray-card {
+  background-color: rgba(255, 255, 255, 0.06);
+  border-radius: 10px;
+  padding: 10px 12px;
+  spacing: 4px;
+}
+.ghtray-name {
+  font-weight: bold;
+}
+.ghtray-chip {
+  border-radius: 9px;
+  padding: 1px 8px;
+  font-size: 8pt;
+}
+.ghtray-chip-inProgress { background-color: rgba(63, 185, 80, 0.22);  color: #8ee59b; }
+.ghtray-chip-inReview   { background-color: rgba(163, 113, 247, 0.24); color: #cfb5ff; }
+.ghtray-chip-blocked    { background-color: rgba(248, 81, 73, 0.22);  color: #ffaaa5; }
+.ghtray-chip-idle       { background-color: rgba(110, 118, 129, 0.25); color: #c5c9ce; }
+.ghtray-chip-success    { background-color: rgba(63, 185, 80, 0.22);  color: #8ee59b; }
+.ghtray-chip-failure    { background-color: rgba(248, 81, 73, 0.22);  color: #ffaaa5; }
+.ghtray-chip-pending    { background-color: rgba(227, 179, 65, 0.24); color: #f3d68a; }
+.ghtray-chip-none       { background-color: rgba(110, 118, 129, 0.25); color: #c5c9ce; }
+.ghtray-item-title {
+  font-weight: bold;
+}
+.ghtray-link:hover .ghtray-item-title,
+.ghtray-link:hover {
+  text-decoration: underline;
+}
+.ghtray-row {
+  spacing: 8px;
+}
+.ghtray-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 4px;
+}
+.ghtray-section-title {
+  font-weight: bold;
+}

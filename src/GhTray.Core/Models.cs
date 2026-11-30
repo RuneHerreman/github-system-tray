@@ -11,6 +11,8 @@ public sealed record ChecksSummary(CheckState State, int Total, int Passed, int 
 {
     public static readonly ChecksSummary Empty = new(CheckState.None, 0, 0, 0, 0);
 
+    public string Text => Describe();
+
     public string Describe() => State switch
     {
         CheckState.None => "no checks",
@@ -41,15 +43,23 @@ public sealed class Person
 
     public required string Login { get; init; }
     public string? AvatarUrl { get; set; }
+
+    /// <summary>Local copy of the avatar (set by the Linux helper for the GNOME extension).</summary>
+    public string? AvatarPath { get; set; }
     public List<WorkItem> Items { get; } = [];
     public DateTimeOffset? LastActive { get; set; }
 
     public bool IsUnassigned => Login == UnassignedLogin;
+
+    [System.Text.Json.Serialization.JsonIgnore]
     public WorkItem? Primary => Items.OrderByDescending(i => i.UpdatedAt).FirstOrDefault();
     public WorkStatus Status => Primary?.Status ?? WorkStatus.Idle;
 }
 
-public sealed record CiRun(string Name, string Branch, CheckState State, bool Running, DateTimeOffset When, TimeSpan? Duration, string? Actor, string Url);
+public sealed record CiRun(string Name, string Branch, CheckState State, bool Running, DateTimeOffset When, TimeSpan? Duration, string? Actor, string Url)
+{
+    public double? DurationSeconds => Duration?.TotalSeconds;
+}
 
 public sealed record DeployInfo(string Environment, string Sha, DateTimeOffset When, int? Behind, string Url);
 

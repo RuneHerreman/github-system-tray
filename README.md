@@ -1,8 +1,8 @@
 # GhTray
 
-GhTray is a small Windows app. It shows the GitHub work of your team and the CI status of your repository.
+GhTray is a small app for Windows and for GNOME on Linux. It shows the GitHub work of your team and the CI status of your repository.
 
-GhTray shows its data in two locations on the taskbar:
+On Windows, GhTray shows its data in two locations on the taskbar:
 
 - **The pill.** The pill is a small panel to the left of the notification area. It shows the faces of the people with active work, the number of active items, and a CI dot.
 - **The tray icon.** The tray icon is a round badge in the notification area. It shows the number of active items. The color of its ring shows the CI status.
@@ -11,9 +11,9 @@ Click the pill or the tray icon to open the **flyout**. The flyout shows each pe
 
 ---
 
-## Getting started
+## Getting started on Windows
 
-Do these steps one time on a new computer.
+Do these steps one time on a new computer. For Linux, see [Getting started on Linux (GNOME)](#getting-started-on-linux-gnome).
 
 ### Step 1: Make sure that you have the necessary items
 
@@ -69,7 +69,7 @@ If you have more than one GitHub account (for example, school and personal), do 
 2. Build the app:
 
    ```powershell
-   dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
+   dotnet publish src/GhTray.Windows/GhTray.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
    ```
 
 The build makes one file: `publish\GhTray.exe`. The file is approximately 68 MB. It does not need an installed .NET runtime.
@@ -111,6 +111,109 @@ You can also go to **Settings › Personalization › Taskbar › Other system t
 1. Right-click the tray icon.
 2. Click **Start with Windows**.
 
+---
+
+## Getting started on Linux (GNOME)
+
+On Linux, GhTray is a GNOME Shell extension. It shows the faces, the count and the CI dot in the top bar. Click it to open the menu with the same data as the Windows flyout.
+
+The extension uses a helper program, `ghtray`, to get the data from GitHub. The install script builds the helper and installs both.
+
+### Step 1: Make sure that you have the necessary items
+
+You must have:
+
+- GNOME Shell 45 or newer (for example, Ubuntu 24.04 or Fedora 39). To see the version, run `gnome-shell --version`.
+- A GitHub account with access to the repositories or the project board.
+
+### Step 2: Install the tools
+
+1. Install the GitHub CLI. Use the instructions for your distribution on [cli.github.com](https://cli.github.com).
+2. Install the .NET 8 SDK. For example, on Ubuntu:
+
+   ```bash
+   sudo apt install dotnet-sdk-8.0
+   ```
+
+   On Fedora:
+
+   ```bash
+   sudo dnf install dotnet-sdk-8.0
+   ```
+
+3. Make sure that `git` is installed.
+
+### Step 3: Sign in to GitHub
+
+1. Sign in with the GitHub CLI:
+
+   ```bash
+   gh auth login -s read:project,read:org
+   ```
+
+2. Follow the instructions on the screen. If your organization uses SSO, authorize it in the browser.
+3. If you have more than one GitHub account, do step 3 one time for each account.
+
+### Step 4: Get the code and install the extension
+
+1. Clone the repository:
+
+   ```bash
+   git clone https://github.com/RuneHerreman/github-system-tray.git
+   cd github-system-tray
+   ```
+
+2. Run the install script:
+
+   ```bash
+   ./scripts/install-gnome.sh
+   ```
+
+The script builds the helper and copies the extension to `~/.local/share/gnome-shell/extensions/ghtray@runeherreman.github.io`.
+
+### Step 5: Enable the extension
+
+1. Log out and log in again. GNOME Shell loads new extensions only when you log in.
+2. Enable the extension:
+
+   ```bash
+   gnome-extensions enable ghtray@runeherreman.github.io
+   ```
+
+You can also enable it in the **Extensions** app.
+
+### Step 6: Select what to show
+
+1. Open the **Extensions** app.
+2. Click the settings button of **GhTray**.
+3. Click **+** to add a view.
+4. Select the **Account**, the **Board**, the **Active columns**, and the **Repositories**.
+5. Click **Save**.
+
+The top bar shows the data after some seconds. Click it to open the menu. Use **View** in the menu to change between views.
+
+### Update the extension
+
+1. Get the new code:
+
+   ```bash
+   git pull
+   ```
+
+2. Run the install script again:
+
+   ```bash
+   ./scripts/install-gnome.sh
+   ```
+
+3. Log out and log in again.
+
+### Differences from Windows
+
+- The data shows in the top bar, not in the system tray. GNOME has no system tray by default.
+- The configuration file is `~/.config/ghtray/config.json`.
+- Notifications use the GNOME notification list. Click a notification to dismiss it. It does not open the link.
+- The repo folder function (**Choose repo folder…**) is not available. Add the repository to the view in the settings.
 ---
 
 ## Use the app
@@ -215,7 +318,7 @@ GhTray does not change the active account of the GitHub CLI.
 
 ## Configuration file
 
-The settings window saves the data in `config.json`. This file is in the same folder as `GhTray.exe`. You can also change the file with a text editor.
+The settings window saves the data in `config.json`. On Windows, this file is in the same folder as `GhTray.exe`. On Linux, it is `~/.config/ghtray/config.json`. You can also change the file with a text editor.
 
 > **Caution:** The settings window removes the comments from `config.json` when you save.
 
@@ -272,6 +375,18 @@ You can also use the `GITHUB_TOKEN` environment variable, `GH_TOKEN`, or the `"t
 Windows gives each tray icon only one small square. Windows 11 does not support taskbar toolbars. Because of this, the pill is a separate small window on the taskbar. The taskbar is the owner of the pill, so the pill stays on top of the taskbar.
 
 The pill is not an official part of the taskbar. A large Windows update can move or hide it. The tray icon continues to work. You can hide the pill with **Show on taskbar** in the menu.
+
+---
+
+## Project layout
+
+| Folder | Content |
+|---|---|
+| `src/GhTray.Core` | The GitHub queries, the views, the change checks, and the notification rules. Windows and Linux use this code. |
+| `src/GhTray.Windows` | The Windows app: tray icon, pill, flyout, and settings window. |
+| `src/GhTray.Cli` | The `ghtray` helper for the GNOME extension. |
+| `gnome/` | The GNOME Shell extension and its preferences window. |
+| `scripts/` | The install script for GNOME. |
 
 ---
 

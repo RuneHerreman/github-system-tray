@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- "ghtray" helper for Linux/GNOME (works anywhere): streams snapshots as JSON lines for the Shell extension. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>GhTray.Cli</RootNamespace>
+    <AssemblyName>ghtray</AssemblyName>
+    <Version>0.4.0</Version>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GhTray.Core\GhTray.Core.csproj" />
+  </ItemGroup>
+
+</Project>

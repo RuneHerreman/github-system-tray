@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/GhTray.Cli/GhTray.Cli.csproj" />
+    <Project Path="src/GhTray.Core/GhTray.Core.csproj" />
+  </Folder>
+  <Folder Name="/src/GhTray.Windows/">
+    <Project Path="src/GhTray.Windows/GhTray.csproj" />
+  </Folder>
+</Solution>
