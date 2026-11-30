@@ -129,9 +129,23 @@ public sealed class TaskbarPill : Form
             _taskbarHeight = height; // e.g. after a DPI or taskbar-size change
             Render();
         }
-        if (_size.IsEmpty) Render();
         var notify = FindWindowEx(_taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
         var rightEdge = notify != IntPtr.Zero && GetWindowRect(notify, out var nr) ? nr.Left : tb.Right - Scale(300);
+        MeasureTaskbarContent(rightEdge);
+
+        // Only use the free space between the taskbar's own items (Start, app buttons) and the tray.
+        var maxWidth = _contentRight is { } cr ? rightEdge - Scale(6) - (cr + Scale(8)) : int.MaxValue;
+        if (maxWidth != _maxWidth || _size.IsEmpty)
+        {
+            _maxWidth = maxWidth;
+            Render();
+        }
+        if (_tooWide)
+        {
+            if (Visible) Hide(); // a full taskbar: no room even for the count. The tray icon still shows it.
+            return;
+        }
+
         var x = rightEdge - _size.Width - Scale(6);
         var y = tb.Top + (height - _size.Height) / 2;
 
@@ -141,6 +155,28 @@ public sealed class TaskbarPill : Form
             if (!Visible) ShowWindow(Handle, 4 /* SW_SHOWNOACTIVATE */);
             Render();
         }
+    }
+
+    // Where the taskbar's app buttons end, measured off the UI thread (UI Automation is cross-process).
+    private volatile object? _contentRightBox; // boxed int?, written by the background task
+    private int? _contentRight => _contentRightBox as int?;
+    private bool _measuring;
+    private DateTime _lastMeasure = DateTime.MinValue;
+    private int _maxWidth = int.MaxValue;
+    private bool _tooWide;
+
+    private void MeasureTaskbarContent(int trayLeft)
+    {
+        if (_measuring || DateTime.Now - _lastMeasure < TimeSpan.FromSeconds(2)) return;
+        _measuring = true;
+        _lastMeasure = DateTime.Now;
+        var taskbar = _taskbar;
+        Task.Run(() =>
+        {
+            var right = TaskbarLayout.ContentRight(taskbar, trayLeft);
+            if (right is not null) _contentRightBox = right; // keep the last good value on failure
+            _measuring = false;
+        });
     }
 
     private int Scale(int px) => (int)Math.Round(px * DeviceDpi / 96.0);
@@ -215,9 +251,18 @@ public sealed class TaskbarPill : Form
         var glyphs = countPath.GetBounds();
         var textWidth = glyphs.Width;
         var ci = Scale(9);
-        var facesWidth = shown.Count == 0 ? 0 : face + (shown.Count - 1) * (face - overlap);
         var left = Scale(10);
-        var width = (int)Math.Ceiling(left + facesWidth + (facesWidth > 0 ? gap : 0) + textWidth + gap + ci + Scale(11));
+        int WidthFor(int faces)
+        {
+            var fw = faces == 0 ? 0 : face + (faces - 1) * (face - overlap);
+            return (int)Math.Ceiling(left + fw + (fw > 0 ? gap : 0) + textWidth + gap + ci + Scale(11));
+        }
+        // Not enough free space on the taskbar: drop faces from the end, then give up (Reposition hides us).
+        while (shown.Count > 0 && WidthFor(shown.Count) > _maxWidth)
+            shown.RemoveAt(shown.Count - 1);
+        _tooWide = WidthFor(shown.Count) > _maxWidth;
+        var facesWidth = shown.Count == 0 ? 0 : face + (shown.Count - 1) * (face - overlap);
+        var width = WidthFor(shown.Count);
         _size = new Size(width, h);
 
         using var bmp = new Bitmap(width, h, PixelFormat.Format32bppArgb);
