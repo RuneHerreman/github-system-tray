@@ -1,0 +1,20 @@
+{
+  // Remove either "project" or "repos" if you only want one source.
+  // When both are set, items are merged by person and de-duplicated by URL.
+  "project": {
+    "ownerType": "organization",   // "organization" or "user"
+    "owner": "my-org",
+    "number": 1,                   // from the project URL: .../projects/<number>
+    "statusField": "Status",
+    "activeStatuses": ["In Progress"],
+    "includeDrafts": true
+  },
+  "repos": {
+    "names": ["my-org/my-repo"],
+    "includePullRequests": true,   // open PRs, grouped by assignee (or author if none)
+    "includeAssignedIssues": true, // open issues that have an assignee
+    "commitDays": 0                // > 0 adds "N commits in the last X days" per author
+  },
+  "pollMinutes": 5,
+  "token": ""                      // fallback if GITHUB_TOKEN is not set
+}
