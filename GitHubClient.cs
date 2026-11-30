@@ -6,22 +6,6 @@ using System.Text.Json;
 
 namespace GhTray;
 
-public enum ItemKind { Issue, PullRequest, Draft, Commits }
-
-/// <summary>One row in the popup. An item with two assignees appears once under each.</summary>
-public sealed record WorkItem(string Person, ItemKind Kind, string Ref, string Title, string? Url)
-{
-    /// <summary>Identity used to count / de-duplicate items across people and sources.</summary>
-    public string Key => Url ?? $"{Kind}:{Ref}:{Title}";
-}
-
-public sealed record Snapshot(string Title, string? BoardUrl, IReadOnlyList<WorkItem> Items, DateTime FetchedAt)
-{
-    public const string Unassigned = "Unassigned";
-
-    public int ActiveCount => Items.Where(i => i.Kind != ItemKind.Commits).Select(i => i.Key).Distinct().Count();
-}
-
 public sealed class GitHubException(string message) : Exception(message);
 
 public sealed class GitHubClient
@@ -34,87 +18,131 @@ public sealed class GitHubClient
     private static HttpClient CreateHttp()
     {
         var http = new HttpClient { BaseAddress = new Uri("https://api.github.com/"), Timeout = TimeSpan.FromSeconds(30) };
-        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("GhTray", "0.1"));
-        http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("GhTray", "0.2"));
+        http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         return http;
     }
 
-    // ---------------------------------------------------------------- token
+    // ================================================================ token
 
     /// <summary>GITHUB_TOKEN, then GH_TOKEN, then config "token", then the GitHub CLI's token.</summary>
-    public static async Task<(string Token, string Source)> ResolveTokenAsync(AppConfig cfg)
+    public static async Task<string> ResolveTokenAsync(AppConfig cfg)
     {
         foreach (var name in new[] { "GITHUB_TOKEN", "GH_TOKEN" })
         {
             var v = Environment.GetEnvironmentVariable(name);
-            if (!string.IsNullOrWhiteSpace(v)) return (v.Trim(), name);
+            if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
         }
-        if (!string.IsNullOrWhiteSpace(cfg.Token)) return (cfg.Token.Trim(), "config.json");
+        if (!string.IsNullOrWhiteSpace(cfg.Token)) return cfg.Token.Trim();
 
-        var gh = await TryGhCliTokenAsync();
-        if (gh is not null) return (gh, "gh auth token");
+        var (ok, output) = await Proc.RunAsync("gh", "auth token");
+        if (ok && output.Length > 0) return output;
 
         throw new ConfigException("No GitHub token. Set GITHUB_TOKEN or \"token\" in config.json.");
     }
 
-    private static async Task<string?> TryGhCliTokenAsync()
-    {
-        try
-        {
-            using var p = Process.Start(new ProcessStartInfo("gh", "auth token")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            });
-            if (p is null) return null;
-            var output = await p.StandardOutput.ReadToEndAsync();
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await p.WaitForExitAsync(cts.Token);
-            var token = output.Trim();
-            return p.ExitCode == 0 && token.Length > 0 ? token : null;
-        }
-        catch
-        {
-            return null; // gh not installed / not logged in
-        }
-    }
+    // ================================================================ fetch
 
-    // ---------------------------------------------------------------- fetch
-
-    public async Task<Snapshot> FetchAsync(AppConfig cfg)
+    public async Task<Snapshot> FetchAsync(AppConfig cfg, RepoFolderInfo? folder)
     {
         var items = new List<WorkItem>();
+        var avatars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var lastActive = new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
         string? title = null, boardUrl = null;
 
         if (cfg.Project is { } p)
         {
-            var (t, url, projectItems) = await FetchProjectAsync(p);
+            var (t, url) = await FetchProjectAsync(p, items, avatars);
             title = t;
             boardUrl = url;
-            items.AddRange(projectItems);
         }
 
-        if (cfg.Repos is { } r)
+        CiInfo? ci = null;
+        if (cfg.Repos is { Names.Count: > 0 } r)
         {
-            var results = await Task.WhenAll(r.Names.Select(n => FetchRepoAsync(n, r)));
-            foreach (var (_, url, repoItems) in results)
+            var primary = cfg.PrimaryRepo;
+            var tasks = r.Names.Select(n => FetchRepoAsync(n, r, cfg.Ci, n.Equals(primary, StringComparison.OrdinalIgnoreCase))).ToList();
+            var results = await Task.WhenAll(tasks);
+            foreach (var res in results)
             {
-                boardUrl ??= url;
-                items.AddRange(repoItems);
+                items.AddRange(res.Items);
+                foreach (var (k, v) in res.Avatars) avatars.TryAdd(k, v);
+                foreach (var (k, v) in res.LastActive)
+                    if (!lastActive.TryGetValue(k, out var cur) || v > cur) lastActive[k] = v;
+                if (res.Ci is not null) ci = res.Ci;
             }
+            boardUrl ??= results[0].Url;
             title ??= r.Names.Count == 1 ? r.Names[0] : $"{r.Names.Count} repositories";
+
+            if (ci is not null && cfg.Ci.Enabled)
+                ci = await AddRunsAsync(ci, folder?.Repo.Equals(ci.Repo, StringComparison.OrdinalIgnoreCase) == true ? folder.Branch : null, cfg.Ci);
         }
 
-        // Same issue from the board and from the repo scan -> keep one row per person.
-        var deduped = items
-            .GroupBy(i => (i.Person.ToLowerInvariant(), i.Key))
-            .Select(g => g.First())
+        var (viewer, reviews) = await FetchViewerAndReviewsAsync(cfg.Repos?.Names);
+
+        // ---- build people
+        var people = new Dictionary<string, Person>(StringComparer.OrdinalIgnoreCase);
+        Person Get(string login) => people.TryGetValue(login, out var x) ? x : people[login] = new Person { Login = login };
+
+        var seen = new HashSet<(string, string)>();
+        foreach (var item in items) // board items come first, so they win de-duplication
+        {
+            IReadOnlyList<string> who = item.Assignees.Count > 0 ? item.Assignees : new[] { Person.UnassignedLogin };
+            foreach (var login in who)
+                if (seen.Add((login.ToLowerInvariant(), item.Key)))
+                    Get(login).Items.Add(item);
+        }
+        foreach (var login in lastActive.Keys) Get(login); // idle contributors
+        foreach (var person in people.Values)
+        {
+            if (avatars.TryGetValue(person.Login, out var a)) person.AvatarUrl = a;
+            if (lastActive.TryGetValue(person.Login, out var la)) person.LastActive = la;
+            var prCommit = person.Items.Select(i => i.Pr?.LastCommitAt).Where(d => d is not null).DefaultIfEmpty(null).Max();
+            if (prCommit is not null && (person.LastActive is null || prCommit > person.LastActive)) person.LastActive = prCommit;
+        }
+
+        var ordered = people.Values
+            .OrderBy(x => x.IsUnassigned ? 2 : x.Items.Count > 0 ? 0 : 1)
+            .ThenBy(x => x.Login, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        return new Snapshot(title ?? "GitHub", boardUrl, deduped, DateTime.Now);
+        return new Snapshot(title ?? "GitHub", boardUrl, ordered, ci, reviews, viewer, DateTime.Now);
     }
+
+    // ---------------------------------------------------------------- fragments
+
+    private const string Fragments = """
+        fragment Checks on Commit {
+          committedDate
+          statusCheckRollup {
+            state
+            contexts(first: 1) {
+              totalCount
+              checkRunCountsByState { state count }
+              statusContextCountsByState { state count }
+            }
+          }
+        }
+        fragment PrFields on PullRequest {
+          title number url updatedAt isDraft headRefName
+          repository { nameWithOwner }
+          labels(first: 10) { nodes { name } }
+          author { login avatarUrl }
+          assignees(first: 10) { nodes { login avatarUrl } }
+          commits(last: 1) { nodes { commit { ...Checks } } }
+        }
+        fragment IssueFields on Issue {
+          title number url updatedAt
+          repository { nameWithOwner }
+          labels(first: 10) { nodes { name } }
+          assignees(first: 10) { nodes { login avatarUrl } }
+          closedByPullRequestsReferences(first: 3) {
+            nodes { number url isDraft headRefName commits(last: 1) { nodes { commit { ...Checks } } } }
+          }
+        }
+        """;
+
+    // ---------------------------------------------------------------- project board
 
     private const string ProjectQuery = """
         query($login: String!, $number: Int!, $status: String!, $cursor: String) {
@@ -125,14 +153,15 @@ public sealed class GitHubClient
               items(first: 100, after: $cursor) {
                 pageInfo { hasNextPage endCursor }
                 nodes {
+                  updatedAt
                   fieldValueByName(name: $status) {
                     ... on ProjectV2ItemFieldSingleSelectValue { name }
                   }
                   content {
                     __typename
-                    ... on Issue       { title number url repository { nameWithOwner } assignees(first: 10) { nodes { login } } }
-                    ... on PullRequest { title number url repository { nameWithOwner } assignees(first: 10) { nodes { login } } }
-                    ... on DraftIssue  { title assignees(first: 10) { nodes { login } } }
+                    ... on Issue       { ...IssueFields }
+                    ... on PullRequest { ...PrFields }
+                    ... on DraftIssue  { title updatedAt assignees(first: 10) { nodes { login avatarUrl } } }
                   }
                 }
               }
@@ -141,188 +170,329 @@ public sealed class GitHubClient
         }
         """;
 
-    private async Task<(string Title, string Url, List<WorkItem> Items)> FetchProjectAsync(ProjectSource p)
+    private async Task<(string Title, string Url)> FetchProjectAsync(ProjectSource p, List<WorkItem> items, Dictionary<string, string> avatars)
     {
-        var query = ProjectQuery.Replace("__ROOT__", p.OwnerType); // validated: "organization" | "user"
+        var query = ProjectQuery.Replace("__ROOT__", p.OwnerType) + Fragments; // ownerType is validated
         var active = new HashSet<string>(p.ActiveStatuses, StringComparer.OrdinalIgnoreCase);
-        var items = new List<WorkItem>();
         string? cursor = null, title = null, url = null;
 
-        for (var page = 0; page < 50; page++) // 5000 items is plenty; guards against a runaway loop
+        for (var page = 0; page < 50; page++)
         {
             var data = await QueryAsync(query, new { login = p.Owner, number = p.Number, status = p.StatusField, cursor });
 
-            var owner = data.GetProperty("owner");
-            if (owner.ValueKind == JsonValueKind.Null)
-                throw new GitHubException($"No {p.OwnerType} named \"{p.Owner}\".");
-            var project = owner.GetProperty("projectV2");
-            if (project.ValueKind == JsonValueKind.Null)
-                throw new GitHubException($"Project #{p.Number} not found for {p.Owner} (or the token lacks read:project).");
+            var owner = data.Obj("owner") ?? throw new GitHubException($"No {p.OwnerType} named \"{p.Owner}\".");
+            var project = owner.Obj("projectV2")
+                ?? throw new GitHubException($"Project #{p.Number} not found for {p.Owner} (or the token lacks read:project).");
 
-            title = project.GetProperty("title").GetString();
-            url = project.GetProperty("url").GetString();
+            title = project.Str("title");
+            url = project.Str("url");
             var conn = project.GetProperty("items");
 
             foreach (var node in conn.GetProperty("nodes").EnumerateArray())
             {
-                if (node.ValueKind == JsonValueKind.Null) continue;
-                var status = node.GetProperty("fieldValueByName");
-                if (status.ValueKind != JsonValueKind.Object || !status.TryGetProperty("name", out var sName)) continue;
-                if (!active.Contains(sName.GetString() ?? "")) continue;
+                if (node.ValueKind != JsonValueKind.Object) continue;
+                var statusName = node.Obj("fieldValueByName")?.Str("name");
+                if (statusName is null || !active.Contains(statusName)) continue;
+                var content = node.Obj("content");
+                if (content is null) continue;
 
-                var content = node.GetProperty("content");
-                if (content.ValueKind != JsonValueKind.Object) continue; // redacted / no access
-
-                var type = content.GetProperty("__typename").GetString();
-                var kind = type switch
+                var status = StatusFromColumn(statusName);
+                var item = content.Value.Str("__typename") switch
                 {
-                    "Issue" => ItemKind.Issue,
-                    "PullRequest" => ItemKind.PullRequest,
-                    "DraftIssue" => ItemKind.Draft,
-                    _ => (ItemKind?)null,
+                    "Issue" => ParseIssue(content.Value, status, avatars, []),
+                    "PullRequest" => ParsePr(content.Value, status, avatars, []),
+                    "DraftIssue" when p.IncludeDrafts => ParseDraft(content.Value, status, avatars),
+                    _ => null,
                 };
-                if (kind is null || (kind == ItemKind.Draft && !p.IncludeDrafts)) continue;
-
-                var itemTitle = content.GetProperty("title").GetString() ?? "";
-                string reference;
-                string? itemUrl = null;
-                if (kind == ItemKind.Draft)
-                {
-                    reference = "draft";
-                }
-                else
-                {
-                    reference = $"{content.GetProperty("repository").GetProperty("nameWithOwner").GetString()}#{content.GetProperty("number").GetInt32()}";
-                    itemUrl = content.GetProperty("url").GetString();
-                }
-
-                foreach (var person in Logins(content))
-                    items.Add(new WorkItem(person, kind.Value, reference, itemTitle, itemUrl));
+                if (item is not null) items.Add(item);
             }
 
             var pageInfo = conn.GetProperty("pageInfo");
             if (!pageInfo.GetProperty("hasNextPage").GetBoolean()) break;
-            cursor = pageInfo.GetProperty("endCursor").GetString();
+            cursor = pageInfo.Str("endCursor");
         }
 
-        return (title ?? $"Project #{p.Number}", url ?? "", items);
+        return (title ?? $"Project #{p.Number}", url ?? "");
     }
 
+    private static WorkStatus StatusFromColumn(string name) =>
+        name.Contains("review", StringComparison.OrdinalIgnoreCase) ? WorkStatus.InReview
+        : name.Contains("block", StringComparison.OrdinalIgnoreCase) ? WorkStatus.Blocked
+        : WorkStatus.InProgress;
+
+    // ---------------------------------------------------------------- repositories
+
     private const string RepoQuery = """
-        query($owner: String!, $name: String!, $prs: Boolean!, $issues: Boolean!, $commits: Boolean!, $since: GitTimestamp) {
+        query($owner: String!, $name: String!, $prs: Boolean!, $issues: Boolean!, $history: Boolean!,
+              $since: GitTimestamp, $deploy: Boolean!, $envs: [String!]) {
           repository(owner: $owner, name: $name) {
             nameWithOwner
             url
-            pullRequests(states: OPEN, first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) @include(if: $prs) {
-              nodes { title number url isDraft author { login } assignees(first: 10) { nodes { login } } }
+            pullRequests(states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) @include(if: $prs) {
+              nodes { ...PrFields }
             }
-            issues(states: OPEN, first: 100, filterBy: { assignee: "*" }, orderBy: { field: UPDATED_AT, direction: DESC }) @include(if: $issues) {
-              nodes { title number url assignees(first: 10) { nodes { login } } }
+            issues(states: OPEN, first: 50, filterBy: { assignee: "*" }, orderBy: { field: UPDATED_AT, direction: DESC }) @include(if: $issues) {
+              nodes { ...IssueFields }
             }
-            defaultBranchRef @include(if: $commits) {
+            defaultBranchRef {
+              name
               target {
                 ... on Commit {
-                  history(first: 100, since: $since) {
-                    nodes { messageHeadline author { name user { login } } }
+                  oid
+                  messageHeadline
+                  author { user { login } name }
+                  ...Checks
+                  history(first: 100, since: $since) @include(if: $history) {
+                    nodes { committedDate author { name user { login avatarUrl } } }
                   }
                 }
               }
+            }
+            deployments(first: 1, environments: $envs, orderBy: { field: CREATED_AT, direction: DESC }) @include(if: $deploy) {
+              nodes { commitOid createdAt }
             }
           }
         }
         """;
 
-    private async Task<(string Name, string Url, List<WorkItem> Items)> FetchRepoAsync(string fullName, RepoSource r)
+    private sealed record RepoResult(string Url, List<WorkItem> Items, Dictionary<string, string> Avatars, Dictionary<string, DateTimeOffset> LastActive, CiInfo? Ci);
+
+    private async Task<RepoResult> FetchRepoAsync(string fullName, RepoSource r, CiOptions ciOpts, bool isPrimary)
     {
         var parts = fullName.Split('/');
-        var data = await QueryAsync(RepoQuery, new
+        var env = ciOpts.DeployEnvironment;
+        var wantDeploy = isPrimary && ciOpts.Enabled && !string.IsNullOrWhiteSpace(env);
+        var data = await QueryAsync(RepoQuery + Fragments, new
         {
             owner = parts[0],
             name = parts[1],
             prs = r.IncludePullRequests,
             issues = r.IncludeAssignedIssues,
-            commits = r.CommitDays > 0,
+            history = r.CommitDays > 0,
             since = r.CommitDays > 0 ? DateTime.UtcNow.AddDays(-r.CommitDays).ToString("yyyy-MM-ddTHH:mm:ssZ") : null,
+            deploy = wantDeploy,
+            envs = wantDeploy ? new[] { env! } : null,
         });
 
-        var repo = data.GetProperty("repository");
-        if (repo.ValueKind == JsonValueKind.Null)
-            throw new GitHubException($"Repository {fullName} not found (or no access).");
-
-        var name = repo.GetProperty("nameWithOwner").GetString() ?? fullName;
-        var url = repo.GetProperty("url").GetString() ?? $"https://github.com/{fullName}";
+        var repo = data.Obj("repository") ?? throw new GitHubException($"Repository {fullName} not found (or no access).");
+        var name = repo.Str("nameWithOwner") ?? fullName;
+        var url = repo.Str("url") ?? $"https://github.com/{fullName}";
         var items = new List<WorkItem>();
+        var avatars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var lastActive = new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
+        var blocked = r.BlockedLabels;
 
-        if (repo.TryGetProperty("pullRequests", out var prs))
-        {
+        if (repo.Obj("pullRequests") is { } prs)
             foreach (var pr in prs.GetProperty("nodes").EnumerateArray())
-            {
-                var people = Logins(pr, unassignedFallback: false).ToList();
-                if (people.Count == 0 && pr.GetProperty("author") is { ValueKind: JsonValueKind.Object } author)
-                    people.Add(author.GetProperty("login").GetString() ?? Snapshot.Unassigned);
-                if (people.Count == 0) people.Add(Snapshot.Unassigned);
+                if (ParsePr(pr, null, avatars, blocked) is { } item) items.Add(item);
 
-                var title = pr.GetProperty("title").GetString() ?? "";
-                if (pr.GetProperty("isDraft").GetBoolean()) title = "[draft] " + title;
-                foreach (var person in people)
-                    items.Add(new WorkItem(person, ItemKind.PullRequest, $"{name}#{pr.GetProperty("number").GetInt32()}", title, pr.GetProperty("url").GetString()));
-            }
-        }
-
-        if (repo.TryGetProperty("issues", out var issues))
-        {
+        if (repo.Obj("issues") is { } issues)
             foreach (var issue in issues.GetProperty("nodes").EnumerateArray())
-            {
-                foreach (var person in Logins(issue))
-                    items.Add(new WorkItem(person, ItemKind.Issue, $"{name}#{issue.GetProperty("number").GetInt32()}",
-                        issue.GetProperty("title").GetString() ?? "", issue.GetProperty("url").GetString()));
-            }
-        }
+                if (ParseIssue(issue, null, avatars, blocked) is { } item) items.Add(item);
 
-        if (repo.TryGetProperty("defaultBranchRef", out var branch)
-            && branch.ValueKind == JsonValueKind.Object
-            && branch.GetProperty("target").TryGetProperty("history", out var history))
+        CiInfo? ci = null;
+        if (repo.Obj("defaultBranchRef") is { } branch && branch.Obj("target") is { } head)
         {
-            var byAuthor = history.GetProperty("nodes").EnumerateArray()
-                .Select(c =>
-                {
-                    var a = c.GetProperty("author");
-                    var login = a.GetProperty("user") is { ValueKind: JsonValueKind.Object } u ? u.GetProperty("login").GetString() : null;
-                    return (Login: login, Name: a.GetProperty("name").GetString(), Headline: c.GetProperty("messageHeadline").GetString() ?? "");
-                })
-                .GroupBy(c => c.Login ?? c.Name ?? "unknown");
-
-            foreach (var g in byAuthor)
+            if (head.Obj("history") is { } history)
             {
-                var n = g.Count();
-                var latest = g.First().Headline; // history is newest first
-                var commitsUrl = g.First().Login is { } login ? $"{url}/commits?author={Uri.EscapeDataString(login)}" : $"{url}/commits";
-                items.Add(new WorkItem(g.Key, ItemKind.Commits, name,
-                    $"{n} commit{(n == 1 ? "" : "s")} in {r.CommitDays}d · {latest}", commitsUrl));
-            }
-        }
-
-        return (name, url, items);
-    }
-
-    private static IEnumerable<string> Logins(JsonElement content, bool unassignedFallback = true)
-    {
-        var any = false;
-        if (content.TryGetProperty("assignees", out var a))
-        {
-            foreach (var n in a.GetProperty("nodes").EnumerateArray())
-            {
-                if (n.GetProperty("login").GetString() is { Length: > 0 } login)
+                foreach (var c in history.GetProperty("nodes").EnumerateArray())
                 {
-                    any = true;
-                    yield return login;
+                    var user = c.Obj("author")?.Obj("user");
+                    if (user?.Str("login") is not { } login) continue;
+                    if (user.Value.Str("avatarUrl") is { } av) avatars.TryAdd(login, av);
+                    if (c.Date("committedDate") is { } d && (!lastActive.TryGetValue(login, out var cur) || d > cur))
+                        lastActive[login] = d;
                 }
             }
+
+            if (isPrimary && ciOpts.Enabled)
+            {
+                var defaultBranch = branch.Str("name") ?? "main";
+                DeployInfo? deploy = null;
+                if (repo.Obj("deployments")?.GetProperty("nodes") is { } deps && deps.GetArrayLength() > 0)
+                {
+                    var dep = deps[0];
+                    var sha = dep.Str("commitOid") ?? "";
+                    var behind = await CommitsBehindAsync(name, sha, defaultBranch);
+                    deploy = new DeployInfo(env!, sha.Length > 7 ? sha[..7] : sha, dep.Date("createdAt") ?? DateTimeOffset.Now, behind,
+                        $"{url}/deployments/{Uri.EscapeDataString(env!)}");
+                }
+
+                var author = head.Obj("author");
+                ci = new CiInfo(name, url, defaultBranch,
+                    ParseChecks(head).State,
+                    head.Str("oid"),
+                    head.Str("messageHeadline"),
+                    author?.Obj("user")?.Str("login") ?? author?.Str("name"),
+                    [], null, null, deploy);
+            }
         }
-        if (!any && unassignedFallback) yield return Snapshot.Unassigned;
+
+        return new RepoResult(url, items, avatars, lastActive, ci);
     }
 
-    // ---------------------------------------------------------------- transport
+    // ---------------------------------------------------------------- node parsing
+
+    private static WorkItem? ParseIssue(JsonElement n, WorkStatus? boardStatus, Dictionary<string, string> avatars, List<string> blockedLabels)
+    {
+        var assignees = Assignees(n, avatars);
+        var pr = n.Obj("closedByPullRequestsReferences")?.GetProperty("nodes") is { } prs && prs.GetArrayLength() > 0
+            ? ParsePrInfo(prs[0])
+            : null;
+        var status = boardStatus
+            ?? (HasLabel(n, blockedLabels) ? WorkStatus.Blocked
+                : pr is { IsDraft: false } ? WorkStatus.InReview
+                : WorkStatus.InProgress);
+        return new WorkItem(ItemKind.Issue, status, $"{n.Obj("repository")?.Str("nameWithOwner")}#{n.Int("number")}",
+            n.Str("title") ?? "", n.Str("url"), n.Date("updatedAt") ?? DateTimeOffset.MinValue, pr, assignees);
+    }
+
+    private static WorkItem? ParsePr(JsonElement n, WorkStatus? boardStatus, Dictionary<string, string> avatars, List<string> blockedLabels)
+    {
+        var assignees = Assignees(n, avatars);
+        if (assignees.Count == 0 && n.Obj("author") is { } author && author.Str("login") is { } login)
+        {
+            assignees = [login];
+            if (author.Str("avatarUrl") is { } av) avatars.TryAdd(login, av);
+        }
+        var info = ParsePrInfo(n);
+        var status = boardStatus
+            ?? (HasLabel(n, blockedLabels) ? WorkStatus.Blocked
+                : info.IsDraft ? WorkStatus.InProgress
+                : WorkStatus.InReview);
+        return new WorkItem(ItemKind.PullRequest, status, $"{n.Obj("repository")?.Str("nameWithOwner")}#{n.Int("number")}",
+            n.Str("title") ?? "", n.Str("url"), n.Date("updatedAt") ?? DateTimeOffset.MinValue, info, assignees);
+    }
+
+    private static WorkItem ParseDraft(JsonElement n, WorkStatus status, Dictionary<string, string> avatars) =>
+        new(ItemKind.Draft, status, "draft", n.Str("title") ?? "", null, n.Date("updatedAt") ?? DateTimeOffset.MinValue, null, Assignees(n, avatars));
+
+    private static PrInfo ParsePrInfo(JsonElement n)
+    {
+        var commit = n.Obj("commits")?.GetProperty("nodes") is { } cs && cs.GetArrayLength() > 0 ? cs[0].Obj("commit") : null;
+        return new PrInfo(n.Int("number"), n.Str("url") ?? "", n.Str("headRefName") ?? "", n.Bool("isDraft"),
+            commit is { } c ? ParseChecks(c) : ChecksSummary.Empty, commit?.Date("committedDate"));
+    }
+
+    private static ChecksSummary ParseChecks(JsonElement commit)
+    {
+        if (commit.Obj("statusCheckRollup") is not { } rollup) return ChecksSummary.Empty;
+        var state = rollup.Str("state") switch
+        {
+            "SUCCESS" => CheckState.Success,
+            "FAILURE" or "ERROR" => CheckState.Failure,
+            _ => CheckState.Pending,
+        };
+        int total = 0, passed = 0, failed = 0;
+        if (rollup.Obj("contexts") is { } ctx)
+        {
+            total = ctx.Int("totalCount");
+            foreach (var key in new[] { "checkRunCountsByState", "statusContextCountsByState" })
+            {
+                if (ctx.TryGetProperty(key, out var arr) && arr.ValueKind == JsonValueKind.Array)
+                    foreach (var s in arr.EnumerateArray())
+                    {
+                        var count = s.Int("count");
+                        switch (s.Str("state"))
+                        {
+                            case "SUCCESS" or "NEUTRAL" or "SKIPPED": passed += count; break;
+                            case "FAILURE" or "ERROR" or "CANCELLED" or "TIMED_OUT" or "ACTION_REQUIRED" or "STARTUP_FAILURE": failed += count; break;
+                        }
+                    }
+            }
+        }
+        return new ChecksSummary(state, total, passed, failed, Math.Max(0, total - passed - failed));
+    }
+
+    private static List<string> Assignees(JsonElement n, Dictionary<string, string> avatars)
+    {
+        var list = new List<string>();
+        if (n.Obj("assignees") is { } a)
+            foreach (var u in a.GetProperty("nodes").EnumerateArray())
+                if (u.Str("login") is { Length: > 0 } login)
+                {
+                    list.Add(login);
+                    if (u.Str("avatarUrl") is { } av) avatars.TryAdd(login, av);
+                }
+        return list;
+    }
+
+    private static bool HasLabel(JsonElement n, List<string> labels) =>
+        labels.Count > 0 && n.Obj("labels") is { } l &&
+        l.GetProperty("nodes").EnumerateArray().Any(x => labels.Contains(x.Str("name") ?? "", StringComparer.OrdinalIgnoreCase));
+
+    // ---------------------------------------------------------------- CI (REST)
+
+    private async Task<CiInfo> AddRunsAsync(CiInfo ci, string? currentBranch, CiOptions opts)
+    {
+        var runs = await GetRunsAsync($"repos/{ci.Repo}/actions/runs?per_page=6");
+        CiRun? branchRun = null;
+        if (currentBranch is not null && !currentBranch.Equals(ci.DefaultBranch, StringComparison.OrdinalIgnoreCase))
+            branchRun = (await GetRunsAsync($"repos/{ci.Repo}/actions/runs?per_page=1&branch={Uri.EscapeDataString(currentBranch)}")).FirstOrDefault();
+
+        // Repos without the rollup (no checks on the head commit) fall back to the latest default-branch run.
+        var state = ci.MainState;
+        if (state == CheckState.None && runs.FirstOrDefault(r => r.Branch == ci.DefaultBranch) is { } mainRun)
+            state = mainRun.State;
+
+        return ci with { Runs = runs, CurrentBranch = currentBranch, CurrentBranchRun = branchRun, MainState = state };
+    }
+
+    private async Task<List<CiRun>> GetRunsAsync(string path)
+    {
+        var list = new List<CiRun>();
+        var root = await RestAsync(path);
+        if (root is null || !root.Value.TryGetProperty("workflow_runs", out var runs)) return list;
+
+        foreach (var r in runs.EnumerateArray())
+        {
+            var status = r.Str("status");
+            var running = status is not "completed";
+            var state = running ? CheckState.Pending : r.Str("conclusion") switch
+            {
+                "success" or "neutral" or "skipped" => CheckState.Success,
+                "failure" or "timed_out" or "startup_failure" or "action_required" => CheckState.Failure,
+                _ => CheckState.None, // cancelled / stale
+            };
+            var started = r.Date("run_started_at") ?? r.Date("created_at") ?? DateTimeOffset.Now;
+            TimeSpan? duration = running ? null : (r.Date("updated_at") ?? started) - started;
+            list.Add(new CiRun(r.Str("name") ?? "workflow", r.Str("head_branch") ?? "", state, running, started, duration,
+                r.Obj("actor")?.Str("login"), r.Str("html_url") ?? ""));
+        }
+        return list;
+    }
+
+    private async Task<int?> CommitsBehindAsync(string repo, string sha, string branch)
+    {
+        if (sha.Length == 0) return null;
+        var root = await RestAsync($"repos/{repo}/compare/{sha}...{Uri.EscapeDataString(branch)}");
+        return root?.TryGetProperty("ahead_by", out var a) == true ? a.GetInt32() : null;
+    }
+
+    // ---------------------------------------------------------------- viewer + review requests
+
+    private const string ViewerQuery = """
+        query($q: String!) {
+          viewer { login }
+          search(query: $q, type: ISSUE, first: 20) {
+            nodes { ... on PullRequest { number title url repository { nameWithOwner } author { login } } }
+          }
+        }
+        """;
+
+    private async Task<(string? Viewer, List<ReviewRequest> Reviews)> FetchViewerAndReviewsAsync(List<string>? repos)
+    {
+        var q = "is:open is:pr archived:false review-requested:@me";
+        if (repos is { Count: > 0 }) q += " " + string.Join(" ", repos.Select(r => "repo:" + r));
+        var data = await QueryAsync(ViewerQuery, new { q });
+        var list = new List<ReviewRequest>();
+        foreach (var n in data.GetProperty("search").GetProperty("nodes").EnumerateArray())
+            if (n.Str("url") is { } url)
+                list.Add(new ReviewRequest(n.Obj("repository")?.Str("nameWithOwner") ?? "", n.Int("number"), n.Str("title") ?? "", url, n.Obj("author")?.Str("login")));
+        return (data.Obj("viewer")?.Str("login"), list);
+    }
+
+    // ================================================================ transport
 
     private async Task<JsonElement> QueryAsync(string query, object variables)
     {
@@ -331,8 +501,45 @@ public sealed class GitHubClient
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json"),
         };
-        req.Headers.Authorization = new AuthenticationHeaderValue("bearer", _token);
+        var text = await SendAsync(req);
 
+        using var doc = JsonDocument.Parse(text);
+        var root = doc.RootElement;
+        if (root.TryGetProperty("errors", out var errors) && errors.GetArrayLength() > 0)
+        {
+            var list = errors.EnumerateArray().ToList();
+            if (list.Any(e => e.Str("type") == "INSUFFICIENT_SCOPES"))
+            {
+                var needsProject = list.Any(e => e.Str("message")?.Contains("read:project") == true);
+                throw new GitHubException(needsProject
+                    ? "Token is missing the read:project scope."
+                    : "Token is missing a required scope (repo / read:org / read:project).");
+            }
+            var msg = string.Join("; ", list.Select(e => e.Str("message")).Where(m => m is not null).Distinct());
+            throw new GitHubException(msg.Length > 0 ? msg : "GitHub returned an error.");
+        }
+        return root.GetProperty("data").Clone();
+    }
+
+    /// <summary>GET a REST endpoint. Returns null on 404/409/422 (e.g. Actions disabled, unknown sha).</summary>
+    private async Task<JsonElement?> RestAsync(string path)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, path);
+        try
+        {
+            var text = await SendAsync(req);
+            using var doc = JsonDocument.Parse(text);
+            return doc.RootElement.Clone();
+        }
+        catch (GitHubException ex) when (ex.Message.StartsWith("GitHub returned 4"))
+        {
+            return null;
+        }
+    }
+
+    private async Task<string> SendAsync(HttpRequestMessage req)
+    {
+        req.Headers.Authorization = new AuthenticationHeaderValue("bearer", _token);
         HttpResponseMessage resp;
         try
         {
@@ -359,26 +566,58 @@ public sealed class GitHubClient
             }
             if (!resp.IsSuccessStatusCode)
                 throw new GitHubException($"GitHub returned {(int)resp.StatusCode} {resp.ReasonPhrase}.");
+            return text;
+        }
+    }
+}
 
-            using var doc = JsonDocument.Parse(text);
-            var root = doc.RootElement;
-            if (root.TryGetProperty("errors", out var errors) && errors.GetArrayLength() > 0)
+/// <summary>Null-tolerant JsonElement helpers.</summary>
+internal static class J
+{
+    public static JsonElement? Obj(this JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Object ? v : null;
+
+    public static string? Str(this JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    public static int Int(this JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : 0;
+
+    public static bool Bool(this JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+
+    public static DateTimeOffset? Date(this JsonElement e, string name) =>
+        e.Str(name) is { } s && DateTimeOffset.TryParse(s, out var d) ? d : null;
+
+    public static JsonElement? Obj(this JsonElement? e, string name) => e is { } x ? x.Obj(name) : null;
+    public static string? Str(this JsonElement? e, string name) => e is { } x ? x.Str(name) : null;
+    public static DateTimeOffset? Date(this JsonElement? e, string name) => e is { } x ? x.Date(name) : null;
+}
+
+/// <summary>Runs a console tool without flashing a window.</summary>
+internal static class Proc
+{
+    public static async Task<(bool Ok, string Output)> RunAsync(string exe, string args, string? cwd = null)
+    {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo(exe, args)
             {
-                var list = errors.EnumerateArray().ToList();
-                if (list.Any(e => e.TryGetProperty("type", out var t) && t.GetString() == "INSUFFICIENT_SCOPES"))
-                {
-                    var needsProject = list.Any(e => e.TryGetProperty("message", out var m) && m.GetString()?.Contains("read:project") == true);
-                    throw new GitHubException(needsProject
-                        ? "Token is missing the read:project scope."
-                        : "Token is missing a required scope (repo / read:org / read:project).");
-                }
-                var msg = string.Join("; ", list
-                    .Select(e => e.TryGetProperty("message", out var m) ? m.GetString() : null)
-                    .Where(m => m is not null)
-                    .Distinct());
-                throw new GitHubException(msg.Length > 0 ? msg : "GitHub returned an error.");
-            }
-            return root.GetProperty("data").Clone();
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = cwd ?? "",
+            });
+            if (p is null) return (false, "");
+            var output = await p.StandardOutput.ReadToEndAsync();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await p.WaitForExitAsync(cts.Token);
+            return (p.ExitCode == 0, output.Trim());
+        }
+        catch
+        {
+            return (false, "");
         }
     }
 }

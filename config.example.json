@@ -1,20 +1,30 @@
 {
-  // Remove either "project" or "repos" if you only want one source.
-  // When both are set, items are merged by person and de-duplicated by URL.
+  // You can skip this file: right-click › Choose repo folder is enough for one repo.
+  // Use "project", "repos" or both. Items are merged per person and de-duplicated by URL.
   "project": {
     "ownerType": "organization",   // "organization" or "user"
     "owner": "my-org",
     "number": 1,                   // from the project URL: .../projects/<number>
     "statusField": "Status",
-    "activeStatuses": ["In Progress"],
+    // Columns that count as active. Names with "review" / "block" get purple / red dots.
+    "activeStatuses": ["In Progress", "In Review", "Blocked"],
     "includeDrafts": true
   },
   "repos": {
-    "names": ["my-org/my-repo"],
-    "includePullRequests": true,   // open PRs, grouped by assignee (or author if none)
+    "names": ["my-org/my-repo"],   // the chosen repo folder is added in front automatically
+    "includePullRequests": true,   // open PRs, under their assignees (or the author)
     "includeAssignedIssues": true, // open issues that have an assignee
-    "commitDays": 0                // > 0 adds "N commits in the last X days" per author
+    "commitDays": 14,              // committers in this window show as grey "idle" faces
+    "blockedLabels": ["blocked"]
   },
-  "pollMinutes": 5,
-  "token": ""                      // fallback if GITHUB_TOKEN is not set
+  "ci": {
+    "enabled": true,               // CI/CD for the repo folder's repo, else the first repo
+    "deployEnvironment": "production"  // "" to hide the deploy line
+  },
+  "notifications": {
+    "mainFailed": true,
+    "reviewRequested": true
+  },
+  "pollMinutes": 3,
+  "token": ""                      // fallback if GITHUB_TOKEN is not set (gh CLI login also works)
 }
