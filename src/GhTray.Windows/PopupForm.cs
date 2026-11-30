@@ -58,14 +58,14 @@ public sealed class PopupForm : Form
         _ = DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
     }
 
-    // Clicking the tray icon or the pill hands focus to Explorer, and Explorer can take it back
+    // Clicking the tray icon hands focus to Explorer, and Explorer can take it back
     // just after we open. So focus loss in the first moments after opening is ignored (we grab it again),
     // and "click elsewhere to close" is decided by watching the foreground window instead.
     private static readonly TimeSpan Grace = TimeSpan.FromMilliseconds(600);
     private DateTime _shownAt;
     private readonly System.Windows.Forms.Timer _watch = new() { Interval = 150 };
 
-    /// <summary>Pinned: stays open when you click elsewhere (e.g. to take a screenshot). Close with the pin, Esc, or the tray/pill.</summary>
+    /// <summary>Pinned: stays open when you click elsewhere (e.g. to take a screenshot). Close with the pin, Esc, or the tray icon.</summary>
     public bool Pinned { get; private set; }
 
     protected override void OnDeactivate(EventArgs e)
@@ -126,11 +126,8 @@ public sealed class PopupForm : Form
     {
         // our own tooltips etc. count as "still inside"
         GetWindowThreadProcessId(h, out var pid);
-        return pid == Environment.ProcessId && h != IntPtr.Zero && !IsTaskbarPill(h);
+        return pid == Environment.ProcessId && h != IntPtr.Zero;
     }
-
-    private static bool IsTaskbarPill(IntPtr h) => Control.FromHandle(h) is TaskbarPill;
-
     /// <summary>SetForegroundWindow from a background process is often refused; borrowing the foreground thread's input makes it stick.</summary>
     private static void ForceForeground(IntPtr h)
     {
@@ -175,7 +172,7 @@ public sealed class PopupForm : Form
         if (Visible) Rebuild();
     }
 
-    /// <param name="anchor">Bottom-centre point to open above (the taskbar pill); null = bottom-right corner.</param>
+    /// <param name="anchor">Bottom-centre point to open above; null = bottom-right corner, above the tray.</param>
     public void ShowAnchored(Point? anchor = null)
     {
         _anchor = anchor;

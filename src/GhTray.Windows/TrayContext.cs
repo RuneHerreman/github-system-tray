@@ -1,5 +1,3 @@
-using System.Drawing.Drawing2D;
-using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
@@ -15,10 +13,8 @@ public sealed class TrayContext : ApplicationContext
     private readonly AppState _state = AppState.Load();
     private readonly System.Windows.Forms.Timer _pollTimer = new();
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 700 };
-    private readonly System.Windows.Forms.Timer _pillGuard = new() { Interval = 2000 };
-    private readonly ToolStripMenuItem _startupItem, _openBoardItem, _folderItem, _clearFolderItem, _pillItem, _viewMenu;
+    private readonly ToolStripMenuItem _startupItem, _openBoardItem, _folderItem, _clearFolderItem, _viewMenu;
     private FileSystemWatcher? _configWatcher, _headWatcher;
-    private TaskbarPill? _pill;
     private SettingsForm? _settings;
 
     // fast change detection between full refreshes
@@ -48,7 +44,6 @@ public sealed class TrayContext : ApplicationContext
         _viewMenu = new ToolStripMenuItem("View");
         _folderItem = new ToolStripMenuItem("Choose repo folder…", null, (_, _) => ChooseFolder());
         _clearFolderItem = new ToolStripMenuItem("Forget repo folder", null, (_, _) => SetFolder(null));
-        _pillItem = new ToolStripMenuItem("Show on taskbar", null, (_, _) => TogglePill()) { Checked = _state.ShowPill };
         _startupItem = new ToolStripMenuItem("Start with Windows", null, (_, _) => ToggleStartup()) { Checked = IsStartupEnabled() };
 
         var menu = new ContextMenuStrip();
@@ -61,7 +56,6 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(_folderItem);
         menu.Items.Add(_clearFolderItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(_pillItem);
         menu.Items.Add(_startupItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => ExitThread());
@@ -79,11 +73,7 @@ public sealed class TrayContext : ApplicationContext
         _debounce.Tick += (_, _) => { _debounce.Stop(); _ = RefreshAsync(); };
         _changeTimer.Tick += async (_, _) => await CheckForChangesAsync();
         _changeTimer.Start();
-        _pillGuard.Tick += (_, _) => EnsurePill();
-        _pillGuard.Start();
-
         WatchConfig();
-        EnsurePill();
         _ = RefreshAsync();
 
         // First run: nothing configured yet, so go straight to picking a repo or board.
@@ -170,16 +160,31 @@ public sealed class TrayContext : ApplicationContext
 
     private void UpdateUi()
     {
-        var title = _last?.Title ?? "GitHub";
-        var tip = _last is null ? title : $"{title}: {_last.ActiveCount} in progress";
-        if (_last?.Ci is { } ci) tip += $"\n{ci.DefaultBranch}: {ci.MainState switch { CheckState.Success => "passing", CheckState.Failure => "failing", CheckState.Pending => "running", _ => "no checks" }}";
-        if (_last is { Reviews.Count: > 0 } s) tip += $"\n{s.Reviews.Count} review{(s.Reviews.Count == 1 ? "" : "s")} waiting on you";
-        if (_error is not null) tip += $"\n⚠ {_error}";
+        // The icon shows the pipeline; the tooltip spells out the rest.
+        var lines = new List<string> { _last?.Title ?? "GhTray" };
+        if (_last?.Ci is { } ci)
+            lines.Add($"{ci.DefaultBranch}: " + ci.MainState switch
+            {
+                CheckState.Success => "checks passing",
+                CheckState.Failure => "checks failing",
+                CheckState.Pending => "checks running",
+                _ => "no checks",
+            });
+        if (_last is { } s)
+        {
+            lines.Add($"{s.ActiveCount} item{(s.ActiveCount == 1 ? "" : "s")} active · {s.ActivePeople} {(s.ActivePeople == 1 ? "person" : "people")}");
+            if (s.Reviews.Count > 0) lines.Add($"{s.Reviews.Count} review{(s.Reviews.Count == 1 ? "" : "s")} waiting on you");
+        }
+        else if (_error is null)
+        {
+            lines.Add("Loading…");
+        }
+        if (_error is not null) lines.Add($"⚠ {_error}");
+        var tip = string.Join("\n", lines);
         _tray.Text = tip.Length > 127 ? tip[..126] + "…" : tip; // NotifyIcon limit
 
         SetIcon();
         _popup.SetData(_last, _error);
-        _pill?.SetData(_last, _error is not null && _last is null);
     }
 
     private void UpdateMenu()
@@ -191,8 +196,6 @@ public sealed class TrayContext : ApplicationContext
             ? $"Repo folder: {Path.GetFileName(f.TrimEnd('\\', '/'))}{(_folder?.Branch is { } b ? $" ({b})" : "")}…"
             : "Choose repo folder…";
         _clearFolderItem.Visible = _state.RepoFolder is not null;
-        _pillItem.Checked = _state.ShowPill;
-        _pillItem.Enabled = TaskbarPill.TaskbarAvailable;
     }
 
     // ================================================================ notifications
@@ -210,14 +213,14 @@ public sealed class TrayContext : ApplicationContext
         _tray.ShowBalloonTip(8000, title, text.Length > 200 ? text[..199] + "…" : text, icon);
     }
 
-    // ================================================================ tray icon + pill
+    // ================================================================ tray icon
 
     private void OnTrayClick(object? sender, MouseEventArgs e)
     {
-        if (e.Button == MouseButtons.Left) TogglePopup(null);
+        if (e.Button == MouseButtons.Left) TogglePopup();
     }
 
-    private void TogglePopup(Point? anchor)
+    private void TogglePopup()
     {
         if (_popup.Visible)
         {
@@ -228,74 +231,28 @@ public sealed class TrayContext : ApplicationContext
         // don't immediately re-open it on that same click.
         if ((DateTime.Now - _popup.LastHidden).TotalMilliseconds < 300) return;
         // Let Explorer finish handling the click (it re-focuses the taskbar on mouse-up) before we take focus.
-        _ = ShowSoonAsync(anchor);
+        _ = ShowSoonAsync();
     }
 
-    private async Task ShowSoonAsync(Point? anchor)
+    private async Task ShowSoonAsync()
     {
         await Task.Delay(80);
-        if (!_popup.Visible) _popup.ShowAnchored(anchor);
+        if (!_popup.Visible) _popup.ShowAnchored();
     }
 
-    private void TogglePill()
-    {
-        _state.ShowPill = !_state.ShowPill;
-        _state.Save();
-        EnsurePill();
-    }
-
-    /// <summary>Creates or removes the pill. Also recreates it after Explorer restarts (the taskbar window changes).</summary>
-    private void EnsurePill()
-    {
-        var want = _state.ShowPill && TaskbarPill.TaskbarAvailable;
-        var stale = _pill is not null && (_pill.IsDisposed || !_pill.IsHandleCreated || _pill.OwnerTaskbar != FindTaskbar());
-        if (_pill is not null && (!want || stale))
-        {
-            if (!_pill.IsDisposed) _pill.Dispose();
-            _pill = null;
-        }
-        if (want && _pill is null)
-        {
-            _pill = new TaskbarPill();
-            _pill.Clicked += anchor => TogglePopup(anchor);
-            _pill.Start();
-            _pill.SetData(_last, _error is not null && _last is null);
-        }
-    }
-
-    /// <summary>Round badge: green with the count when something is active, grey at 0. The ring is CI on the default branch.</summary>
+    /// <summary>The icon is the pipeline status of the default branch (see <see cref="TrayIcon"/>).</summary>
     private void SetIcon()
     {
-        var count = _last?.ActiveCount;
-        var size = SystemInformation.SmallIconSize;
-        using var bmp = new Bitmap(size.Width, size.Height);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            g.Clear(Color.Transparent);
-
-            var ringWidth = Math.Max(1.5f, size.Width / 8f);
-            var outer = new RectangleF(0.5f, 0.5f, size.Width - 1.5f, size.Height - 1.5f);
-            var fill = count is > 0 ? Color.FromArgb(35, 134, 54) : Color.FromArgb(87, 96, 106);
-            using (var brush = new SolidBrush(fill)) g.FillEllipse(brush, outer);
-
-            Color? ring = _error is not null && _last is null ? Color.FromArgb(248, 81, 73)
-                : _last?.Ci is { } ci ? Avatars.CheckColor(ci.MainState)
-                : null;
-            if (ring is { } rc)
+        var state = _last is null
+            ? (_error is not null ? TrayIconState.Error : TrayIconState.Loading)
+            : _last.Ci?.MainState switch
             {
-                using var pen = new Pen(rc, ringWidth);
-                var inset = ringWidth / 2;
-                g.DrawEllipse(pen, outer.X + inset, outer.Y + inset, outer.Width - 2 * inset, outer.Height - 2 * inset);
-            }
-
-            var text = count is null ? (_error is not null ? "!" : "…") : count > 99 ? "99" : count.Value.ToString();
-            var fontSize = size.Height * (text.Length >= 2 ? 0.46f : 0.6f);
-            using var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
-            using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString(text, font, Brushes.White, new RectangleF(0, 0.5f, size.Width, size.Height), sf);
-        }
+                CheckState.Success => TrayIconState.Success,
+                CheckState.Failure => TrayIconState.Failure,
+                CheckState.Pending => TrayIconState.Pending,
+                _ => TrayIconState.None,
+            };
+        using var bmp = TrayIcon.Draw(state, SystemInformation.SmallIconSize.Width);
 
         var old = _iconHandle;
         _iconHandle = bmp.GetHicon();
@@ -464,10 +421,8 @@ public sealed class TrayContext : ApplicationContext
         _tray.Visible = false; // otherwise a ghost icon lingers until hovered
         _pollTimer.Stop();
         _changeTimer.Stop();
-        _pillGuard.Stop();
         _configWatcher?.Dispose();
         _headWatcher?.Dispose();
-        _pill?.Dispose();
         _popup.Close();
         base.ExitThreadCore();
     }
@@ -480,15 +435,10 @@ public sealed class TrayContext : ApplicationContext
             _pollTimer.Dispose();
             _changeTimer.Dispose();
             _debounce.Dispose();
-            _pillGuard.Dispose();
             _popup.Dispose();
             if (_iconHandle != IntPtr.Zero) DestroyIcon(_iconHandle);
         }
         base.Dispose(disposing);
     }
-
-    private static IntPtr FindTaskbar() => FindWindow("Shell_TrayWnd", null);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string cls, string? name);
     [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr handle);
 }

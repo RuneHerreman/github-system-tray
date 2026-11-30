@@ -6,7 +6,7 @@ namespace GhTray;
 
 /// <summary>
 /// Recognises screenshot tools (PrtScn / Win+Shift+S overlays and friends), so GhTray doesn't treat them as
-/// "you clicked elsewhere" (closing the flyout) or as a full-screen app (hiding the pill).
+/// "you clicked elsewhere", which would close the flyout.
 /// Finishing a snip passes focus through several windows (overlay closing, "snip saved" notification,
 /// the desktop), so callers also get a short grace period after a capture tool was last seen.
 /// </summary>

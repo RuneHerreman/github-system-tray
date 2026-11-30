@@ -2,12 +2,9 @@
 
 GhTray is a small app for Windows and for GNOME on Linux. It shows the GitHub work of your team and the CI status of your repository.
 
-On Windows, GhTray shows its data in two locations on the taskbar:
+On Windows, GhTray is an icon in the notification area (the system tray). The icon shows the CI status of the default branch.
 
-- **The pill.** The pill is a small panel to the left of the notification area. It shows the faces of the people with active work, the number of active items, and a CI dot.
-- **The tray icon.** The tray icon is a round badge in the notification area. It shows the number of active items. The color of its ring shows the CI status.
-
-Click the pill or the tray icon to open the **flyout**. The flyout shows each person, their issue or pull request (PR), the checks, and the CI runs.
+Click the icon to open the **flyout**. The flyout shows each person, their issue or pull request (PR), the checks, and the CI runs.
 
 ---
 
@@ -95,7 +92,7 @@ The settings use **views**. A view is a set of one account, one optional project
 5. In **Name**, type a name for the view.
 6. Click **Save**.
 
-The pill and the tray icon show data after some seconds.
+The tray icon shows data after some seconds.
 
 ### Step 7: Make the tray icon always visible
 
@@ -218,29 +215,30 @@ The top bar shows the data after some seconds. Click it to open the menu. Use **
 
 ## Use the app
 
-### The pill
+### The tray icon
 
-- Each face shows one person. The small dot on the face shows the status of the person:
+The icon shows the CI status of the default branch:
 
-  | Dot color | Status |
-  |---|---|
-  | Green | In progress |
-  | Purple | In review |
-  | Red | Blocked |
-  | Grey | No active item |
+| Icon | CI status |
+|---|---|
+| Green circle with a check mark | The checks passed. |
+| Red circle with a cross | The checks failed. |
+| Amber circle with three dots | The checks are running. |
+| Grey circle with a line | There are no checks. |
+| Grey circle with "!" | GhTray cannot get the data. |
+| Grey ring | GhTray is loading. |
 
-- The number shows the quantity of active items (issues and PRs in an active column).
-- The dot on the right shows the CI status of the default branch:
+- Hold the pointer on the icon to see a summary. The summary shows the view, the CI status, the active items, and the reviews that wait for you.
+- Click the icon to open the flyout.
 
-  | Dot color | CI status |
-  |---|---|
-  | Green | The checks passed. |
-  | Red | The checks failed. |
-  | Amber | The checks are running. |
-  | Grey | There are no checks. |
+In the flyout, the small dot on each face shows the status of the person:
 
-- Hold the pointer on the pill to see a description.
-- Click the pill to open the flyout.
+| Dot color | Status |
+|---|---|
+| Green | In progress |
+| Purple | In review |
+| Red | Blocked |
+| Grey | No active item |
 
 ### The flyout
 
@@ -264,7 +262,6 @@ Right-click the tray icon to open the menu:
 | Settings… | Opens the settings window. |
 | Choose repo folder… | Adds a local clone to the active view. GhTray also shows the CI of your current branch. |
 | Forget repo folder | Removes the local clone from the view. |
-| Show on taskbar | Shows or hides the pill. |
 | Start with Windows | Starts GhTray when you sign in to Windows. |
 | Exit | Stops GhTray. |
 
@@ -350,7 +347,7 @@ Example:
 | `ci.deployEnvironment` | The GitHub environment for the deployment line. Use `""` to hide the line. | production |
 | `pollMinutes` | The time between two full updates. | 3 |
 
-GhTray keeps the active view, the repo folder, and the pill setting in `%LOCALAPPDATA%\GhTray\state.json`.
+GhTray keeps the active view and the repo folder in `%LOCALAPPDATA%\GhTray\state.json`.
 
 You can also use the `GITHUB_TOKEN` environment variable, `GH_TOKEN`, or the `"token"` key instead of the GitHub CLI.
 
@@ -365,16 +362,7 @@ You can also use the `GITHUB_TOKEN` environment variable, `GH_TOKEN`, or the `"t
 | The settings window shows "No accounts in the GitHub CLI". | Run `gh auth login -s read:project,read:org`. Then click **Reload**. |
 | The flyout shows "Repository … not found". | Make sure that the account of the view has access to the repository. |
 | The tray icon is not visible. | Look in the overflow menu (the **^** arrow). Do step 7. |
-| The pill is not visible. | Right-click the tray icon. Make sure that **Show on taskbar** has a check mark. The pill hides when the taskbar is vertical, when it hides automatically, or when a full-screen app runs. |
 | The app stops unexpectedly. | Look in `%TEMP%\GhTray.log` for the error. |
-
----
-
-## About the pill
-
-Windows gives each tray icon only one small square. Windows 11 does not support taskbar toolbars. Because of this, the pill is a separate small window on the taskbar. The taskbar is the owner of the pill, so the pill stays on top of the taskbar.
-
-The pill is not an official part of the taskbar. A large Windows update can move or hide it. The tray icon continues to work. You can hide the pill with **Show on taskbar** in the menu.
 
 ---
 
@@ -383,7 +371,7 @@ The pill is not an official part of the taskbar. A large Windows update can move
 | Folder | Content |
 |---|---|
 | `src/GhTray.Core` | The GitHub queries, the views, the change checks, and the notification rules. Windows and Linux use this code. |
-| `src/GhTray.Windows` | The Windows app: tray icon, pill, flyout, and settings window. |
+| `src/GhTray.Windows` | The Windows app: tray icon, flyout, and settings window. |
 | `src/GhTray.Cli` | The `ghtray` helper for the GNOME extension. |
 | `gnome/` | The GNOME Shell extension and its preferences window. |
 | `scripts/` | The install script for GNOME. |
@@ -393,6 +381,6 @@ The pill is not an official part of the taskbar. A large Windows update can move
 ## Limits
 
 - For each repository, GhTray reads a maximum of 50 open PRs, 50 assigned issues, 100 commits, and 6 workflow runs.
-- The flyout shows a maximum of 21 faces. The pill shows a maximum of 4 faces. People with active work show first.
+- The flyout shows a maximum of 21 faces. People with active work show first.
 - GitHub does not record when an item moved to a column. Because of this, GhTray cannot show how long a person works on an item. The card shows the time of the last change.
 - If one repository or board fails, GhTray shows a warning. The data from the other sources stays visible.
