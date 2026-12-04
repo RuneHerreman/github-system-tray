@@ -121,6 +121,15 @@ public sealed class ChangeTracker
 
 public sealed record ReviewRequest(string Repo, int Number, string Title, string Url, string? Author, DateTimeOffset? UpdatedAt = null);
 
+/// <summary>The open milestone due next in the primary repository. Counts include issues and PRs, like GitHub's milestone page.</summary>
+public sealed record MilestoneInfo(string Title, string Url, DateTimeOffset DueOn, int Closed, int Total)
+{
+    /// <summary>Whole days until the due date (GitHub stores it as midnight UTC of that day); 0 = due today.</summary>
+    public int DaysLeft => (DueOn.UtcDateTime.Date - DateTime.UtcNow.Date).Days;
+
+    public string LeftText => DaysLeft switch { 0 => "due today", 1 => "1 day left", var d => $"{d} days left" };
+}
+
 public enum ReviewDecision { None, ReviewRequired, Approved, ChangesRequested }
 
 /// <summary>One of the viewer's own open PRs, with what it needs before it can merge.</summary>
@@ -154,7 +163,8 @@ public sealed record Snapshot(
     string? Viewer,
     DateTime FetchedAt,
     IReadOnlyList<string> Warnings,
-    IReadOnlyList<MyPr>? MyPrs = null)
+    IReadOnlyList<MyPr>? MyPrs = null,
+    MilestoneInfo? Milestone = null)
 {
     /// <summary>What needs the viewer: their own PRs that are stuck or ready, then review requests.</summary>
     public IReadOnlyList<NeedItem> NeedsYou => Needs.For(this);

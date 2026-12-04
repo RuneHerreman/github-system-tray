@@ -102,20 +102,28 @@ public sealed class ItemRow(Metrics m, Theme theme) : PaintedControl(m, theme)
     public Color? Tint { get; set; }
     public bool KeyFocus { get; set; }
 
-    private Rectangle _expandRect;
+    private Rectangle _titleRect;
+    private bool _overTitle;
+
+    /// <summary>On a row that expands, only the title opens <see cref="Url"/>; the rest of the row toggles the list.</summary>
+    private bool OpensAt(Point p) => Expander is null || Url is not null && _titleRect.Contains(p);
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        Cursor = Url is not null || Expander is not null && (Url is null || _expandRect.Contains(e.Location)) ? Cursors.Hand : Cursors.Default;
+        Cursor = Url is not null || Expander is not null ? Cursors.Hand : Cursors.Default;
+        var over = Expander is not null && Url is not null && _titleRect.Contains(e.Location);
+        if (over != _overTitle) { _overTitle = over; Invalidate(); }
     }
+
+    protected override void OnMouseLeave(EventArgs e) { _overTitle = false; base.OnMouseLeave(e); }
 
     protected override void OnMouseClick(MouseEventArgs e)
     {
         base.OnMouseClick(e);
         if (e.Button != MouseButtons.Left) return;
-        if (Expander is not null && (Url is null || _expandRect.Contains(e.Location))) ExpandClicked?.Invoke();
-        else Shell.Open(Url);
+        if (OpensAt(e.Location)) Shell.Open(Url);
+        else ExpandClicked?.Invoke();
     }
 
     /// <summary>Keyboard Enter: open the row, or expand it when it has nothing to open.</summary>
@@ -206,7 +214,7 @@ public sealed class ItemRow(Metrics m, Theme theme) : PaintedControl(m, theme)
             }
             var expW = ExpanderWidth(g);
             var w = Math.Max(0, Math.Min(Measure(g, Line1, l1Font) + 1, textX + avail - x - expW));
-            DrawText(g, Line1, l1Font, new Rectangle(x, 0, w, Height), l1Color);
+            DrawTitle(g, Line1, l1Font, new Rectangle(x, 0, w, Height), l1Color);
             DrawExpander(g, x + w + S(6), 0, Height);
             return;
         }
@@ -214,7 +222,7 @@ public sealed class ItemRow(Metrics m, Theme theme) : PaintedControl(m, theme)
         var h1 = M.Body.Height;
         var h2 = M.Small.Height;
         var top = (Height - h1 - h2 - S(2)) / 2;
-        DrawText(g, Line1, M.Body, new Rectangle(textX, top, avail, h1), l1Color);
+        DrawTitle(g, Line1, M.Body, new Rectangle(textX, top, Math.Min(avail, Measure(g, Line1, M.Body) + 1), h1), l1Color);
         var y2 = top + h1 + S(2);
         var ew = ExpanderWidth(g);
         var lw = Math.Max(0, Math.Min(Measure(g, Line2, M.Small) + 1, avail - ew));
@@ -222,17 +230,24 @@ public sealed class ItemRow(Metrics m, Theme theme) : PaintedControl(m, theme)
         DrawExpander(g, textX + lw + (Line2.Length > 0 ? S(4) : 0), y2, h2);
     }
 
+    private void DrawTitle(Graphics g, string text, Font font, Rectangle r, Color color)
+    {
+        _titleRect = Rectangle.Inflate(r, 0, M.S(2));
+        if (!_overTitle) { DrawText(g, text, font, r, color); return; }
+        using var u = new Font(font, FontStyle.Underline);
+        DrawText(g, text, u, r, color);
+    }
+
     private int ExpanderWidth(Graphics g) =>
         Expander is null ? 0 : Measure(g, Expander, M.Small) + M.S(14) + M.S(6);
 
     private void DrawExpander(Graphics g, int x, int y, int h)
     {
-        if (Expander is null) { _expandRect = Rectangle.Empty; return; }
+        if (Expander is null) return;
         var tw = Measure(g, Expander, M.Small);
         DrawText(g, Expander, M.Small, new Rectangle(x, y, tw, h), Theme.Muted);
         var chev = (Expanded ? Glyphs.ChevronUp : Glyphs.ChevronDown).ToString();
         DrawText(g, chev, M.SmallGlyph, new Rectangle(x + tw + M.S(4), y, M.S(12), h), Theme.Muted);
-        _expandRect = new Rectangle(x - M.S(4), 0, tw + M.S(20), Height);
     }
 }
 

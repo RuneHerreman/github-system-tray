@@ -235,7 +235,7 @@ The icon shows the CI status of the default branch:
 
 The flyout has these sections, from top to bottom. Click a row to open the related page on GitHub.
 
-- **Header:** The repository name, the owner, and a link to the board (or the repository). The pin keeps the flyout open, so you can click other windows or make a screenshot. The gear opens the settings.
+- **Header:** The repository name, the owner, a link to the board (or the repository), and the current milestone. The current milestone is the open milestone with the nearest due date that is not in the past. It shows the closed and total number of issues and PRs, and the days until the due date. The pin keeps the flyout open, so you can click other windows or make a screenshot. The gear opens the settings.
 - **Red row at the top:** This row shows only when the checks on the default branch fail. It shows the job that failed. Click **Open log** to open the log of that job.
 - **Needs you:** The items that wait for you:
   - A PR that asks for your review. The link opens the changed files.
@@ -244,7 +244,7 @@ The flyout has these sections, from top to bottom. Click a row to open the relat
   - Your PR that is approved and ready to merge.
 
   If no item waits for you, the section shows "Nothing needs you".
-- **Team:** One row for each person, with the item that needs the most attention. Items that show in **Needs you** do not show here again. The rows with the most urgent status show first. Click **+N more** to see the other items of the person. People who committed recently but have no active item show together in one **Idle** row.
+- **Team:** One row for each person, with the item that needs the most attention. Items that show in **Needs you** do not show here again. The rows with the most urgent status show first. If a person has more items, the row shows **+N more**. Click the row to show or hide the other items. Click the title to open the item on GitHub. People who committed recently but have no active item show together in one **Idle** row.
 - **CI:** The status of the default branch. The small bars show the last 8 commits on the default branch, from old (left) to new (right). Your current branch shows here if it does not show in **Needs you**. **All runs** opens the workflow runs.
 - **Footer:** **View** changes to a different view. **Updated … ago** gets new data when you click it. If GhTray cannot get new data, the footer shows "Couldn't refresh" and keeps the last data.
 

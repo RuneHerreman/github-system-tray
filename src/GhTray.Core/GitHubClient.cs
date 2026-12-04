@@ -105,6 +105,7 @@ public sealed class GitHubClient
         }
 
         CiInfo? ci = null;
+        MilestoneInfo? milestone = null;
         if (cfg.Repos is { Names.Count: > 0 } r)
         {
             var primary = cfg.PrimaryRepo;
@@ -133,6 +134,7 @@ public sealed class GitHubClient
                 foreach (var (k, v) in res.LastActive)
                     if (!lastActive.TryGetValue(k, out var cur) || v > cur) lastActive[k] = v;
                 if (res.Ci is not null) ci = res.Ci;
+                milestone ??= res.Milestone;
                 boardUrl ??= res.Url;
             }
             title ??= r.Names.Count == 1 ? r.Names[0] : $"{r.Names.Count} repositories";
@@ -203,7 +205,7 @@ public sealed class GitHubClient
             .ThenBy(x => x.Login, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        return new Snapshot(title ?? "GitHub", boardUrl, ordered, ci, reviews, viewer, DateTime.Now, warnings, mine);
+        return new Snapshot(title ?? "GitHub", boardUrl, ordered, ci, reviews, viewer, DateTime.Now, warnings, mine, milestone);
     }
 
     // ---------------------------------------------------------------- fragments
@@ -324,7 +326,7 @@ public sealed class GitHubClient
 
     private const string RepoQuery = """
         query($owner: String!, $name: String!, $prs: Boolean!, $issues: Boolean!, $history: Boolean!,
-              $since: GitTimestamp, $deploy: Boolean!, $envs: [String!], $ci: Boolean!) {
+              $since: GitTimestamp, $deploy: Boolean!, $envs: [String!], $ci: Boolean!, $primary: Boolean!) {
           repository(owner: $owner, name: $name) {
             nameWithOwner
             url
@@ -354,11 +356,21 @@ public sealed class GitHubClient
             deployments(first: 1, environments: $envs, orderBy: { field: CREATED_AT, direction: DESC }) @include(if: $deploy) {
               nodes { commitOid createdAt }
             }
+            milestones(states: OPEN, first: 20, orderBy: { field: DUE_DATE, direction: ASC }) @include(if: $primary) {
+              nodes {
+                title url dueOn
+                openIssues: issues(states: OPEN) { totalCount }
+                closedIssues: issues(states: CLOSED) { totalCount }
+                openPrs: pullRequests(states: OPEN) { totalCount }
+                closedPrs: pullRequests(states: [CLOSED, MERGED]) { totalCount }
+              }
+            }
           }
         }
         """;
 
-    private sealed record RepoResult(string Url, List<WorkItem> Items, Dictionary<string, string> Avatars, Dictionary<string, DateTimeOffset> LastActive, CiInfo? Ci);
+    private sealed record RepoResult(string Url, List<WorkItem> Items, Dictionary<string, string> Avatars, Dictionary<string, DateTimeOffset> LastActive, CiInfo? Ci,
+        MilestoneInfo? Milestone = null);
 
     private async Task<RepoResult> FetchRepoAsync(string fullName, RepoSource r, CiOptions ciOpts, bool isPrimary)
     {
@@ -376,6 +388,7 @@ public sealed class GitHubClient
             deploy = wantDeploy,
             envs = wantDeploy ? new[] { env! } : null,
             ci = isPrimary && ciOpts.Enabled,
+            primary = isPrimary,
         });
 
         var repo = data.Obj("repository") ?? throw new GitHubException($"Repository {fullName} not found (or no access).");
@@ -442,7 +455,23 @@ public sealed class GitHubClient
             }
         }
 
-        return new RepoResult(url, items, avatars, lastActive, ci);
+        return new RepoResult(url, items, avatars, lastActive, ci, ParseMilestone(repo));
+    }
+
+    /// <summary>The open milestone due next: the nearest due date that hasn't passed. Milestones without a due date are skipped.</summary>
+    private static MilestoneInfo? ParseMilestone(JsonElement repo)
+    {
+        if (repo.Obj("milestones")?.GetProperty("nodes") is not { } nodes) return null;
+        var today = DateTime.UtcNow.Date;
+        foreach (var m in nodes.EnumerateArray())
+        {
+            if (m.Date("dueOn") is not { } due || due.UtcDateTime.Date < today) continue;
+            int Count(string name) => m.Obj(name)?.Int("totalCount") ?? 0;
+            var closed = Count("closedIssues") + Count("closedPrs");
+            var total = closed + Count("openIssues") + Count("openPrs");
+            return new MilestoneInfo(m.Str("title") ?? "Milestone", m.Str("url") ?? "", due, closed, total);
+        }
+        return null;
     }
 
     // ---------------------------------------------------------------- node parsing

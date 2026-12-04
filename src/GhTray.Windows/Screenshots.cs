@@ -98,7 +98,8 @@ internal static class Screenshots
         Ci(CheckState.Success, "ref-locking", new CiRun("CI", "ref-locking", CheckState.Pending, true, Now.AddMinutes(-3), null, null, RepoUrl + "/actions/runs/2")),
         [new ReviewRequest(Repo, 61, "Pack index reader", $"{RepoUrl}/pull/61", "jonas-v", Now.AddHours(-5))],
         "RuneHerreman", DateTime.Now.AddSeconds(-12), [],
-        [Mine(58, "Ref locking", ReviewDecision.ChangesRequested, Running, "ref-locking")]);
+        [Mine(58, "Ref locking", ReviewDecision.ChangesRequested, Running, "ref-locking")],
+        new MilestoneInfo("W2 – Snapshots & branches", RepoUrl + "/milestone/8", Now.AddDays(2), 14, 31));
 
     private static Snapshot MainFailing() => new(Repo, $"{RepoUrl}/../projects/41",
         [

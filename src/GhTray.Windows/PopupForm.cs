@@ -346,6 +346,15 @@ public sealed class PopupForm : Form
         if (owner is not null) sub.Pieces.Add((owner, null));
         if (s?.BoardUrl is { Length: > 0 } url)
             sub.Pieces.Add((url.Contains("/projects/") ? "Board" : "Repository", url));
+        if (s?.Milestone is { } ms)
+        {
+            // Shorten the title, not the numbers: "W2 – Snapshots & branches · 14/31 · 2d left".
+            var msName = ms.Title.Length > 26 ? ms.Title[..25].TrimEnd() + "…" : ms.Title;
+            var left = ms.DaysLeft == 0 ? "due today" : $"{ms.DaysLeft}d left";
+            sub.Pieces.Add(($"{msName} · {ms.Closed}/{ms.Total} · {left}", ms.Url));
+            _tips.SetToolTip(sub, string.Join(Environment.NewLine, ms.Title,
+                $"{ms.Closed} of {ms.Total} issues and PRs closed · due {ms.DueOn.UtcDateTime:d MMMM} ({ms.LeftText})"));
+        }
         if (sub.Pieces.Count > 0)
         {
             sub.SetBounds(_pad, _y - S(4), _inner, _m.Small.Height + S(4));
