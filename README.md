@@ -4,7 +4,7 @@ GhTray is a small app for Windows and for GNOME on Linux. It shows the GitHub wo
 
 On Windows, GhTray is an icon in the notification area (the system tray). The icon shows the CI status of the default branch.
 
-Click the icon to open the **flyout**. The flyout shows each person, their issue or pull request (PR), the checks, and the CI runs.
+Click the icon to open the **flyout**. The flyout shows the items that need you, the work of each person, and the CI status.
 
 ---
 
@@ -228,27 +228,39 @@ The icon shows the CI status of the default branch:
 | Grey circle with "!" | GhTray cannot get the data. |
 | Grey ring | GhTray is loading. |
 
-- Hold the pointer on the icon to see a summary. The summary shows the view, the CI status, the active items, and the reviews that wait for you.
+- Hold the pointer on the icon to see a summary. The summary shows the view, the CI status, the active items, and the number of items that need you.
 - Click the icon to open the flyout.
-
-In the flyout, the small dot on each face shows the status of the person:
-
-| Dot color | Status |
-|---|---|
-| Green | In progress |
-| Purple | In review |
-| Red | Blocked |
-| Grey | No active item |
 
 ### The flyout
 
-- **Faces:** Hold the pointer on a face to see the work of that person. Click a face to open the main item of that person.
-- **Card:** The card shows the issue title, the repository and the issue number, the PR checks, and other items of the person.
-- **Waiting for your review:** This list shows the PRs that ask for your review.
-- **CI/CD:** This section shows the status of the default branch, your current branch, the last workflow runs, and the last deployment.
-- **Pin icon:** Click the pin to keep the flyout open. Then you can click other windows or make a screenshot.
-- **Refresh icon:** Click it to get new data immediately.
-- Push **Esc** or click outside the flyout to close it.
+The flyout has these sections, from top to bottom. Click a row to open the related page on GitHub.
+
+- **Header:** The repository name, the owner, and a link to the board (or the repository). The pin keeps the flyout open, so you can click other windows or make a screenshot. The gear opens the settings.
+- **Red row at the top:** This row shows only when the checks on the default branch fail. It shows the job that failed. Click **Open log** to open the log of that job.
+- **Needs you:** The items that wait for you:
+  - A PR that asks for your review. The link opens the changed files.
+  - Your PR with requested changes. The link opens the review.
+  - Your PR with failed checks or a merge conflict.
+  - Your PR that is approved and ready to merge.
+
+  If no item waits for you, the section shows "Nothing needs you".
+- **Team:** One row for each person, with the item that needs the most attention. Items that show in **Needs you** do not show here again. The rows with the most urgent status show first. Click **+N more** to see the other items of the person. People who committed recently but have no active item show together in one **Idle** row.
+- **CI:** The status of the default branch. The small bars show the last 8 commits on the default branch, from old (left) to new (right). Your current branch shows here if it does not show in **Needs you**. **All runs** opens the workflow runs.
+- **Footer:** **View** changes to a different view. **Updated … ago** gets new data when you click it. If GhTray cannot get new data, the footer shows "Couldn't refresh" and keeps the last data.
+
+Keyboard: push the **Up** and **Down** arrows to move between rows, **Enter** to open a row, **Right** and **Left** to show and hide the other items of a person, and **Esc** to close the flyout.
+
+The status column on the right uses these colors:
+
+| Status | Meaning |
+|---|---|
+| Red dot, "Checks failed" | One or more checks on the PR failed. |
+| Red dot, "Blocked" | The item is in a "blocked" column or has a blocked label. |
+| Clock and number of days | The item did not change for 5 days or more. |
+| Purple dot, "In review" | The PR waits for a review. |
+| Green dot, "In progress" | Work continues on the item. |
+
+If the GitHub sign-in is not valid, the flyout shows **Sign in again**. Click it to open a terminal with `gh auth login`. When you are signed in, click **Retry** in the footer.
 
 ### The menu
 
@@ -286,7 +298,7 @@ Click the notification to open the run or the PR. You can disable the notificati
 | Pull request | A draft PR is "In progress". An open PR is "In review". The PR shows under its assignees. If it has no assignees, it shows under its author. |
 | Issue | An assigned issue is "In progress". If the issue has a linked open PR, it is "In review". |
 | Label | An item with the label `blocked` is "Blocked". |
-| Commits | A person who committed to the default branch in the last 14 days shows with a grey dot. |
+| Commits | A person who committed to the default branch in the last 14 days, but has no active item, shows in the **Idle** row. |
 
 If an item is on the board and in a repository, GhTray shows it one time. The status from the board has priority.
 
@@ -342,7 +354,7 @@ Example:
 | `account` | The GitHub CLI account for the view. | The active account |
 | `project.activeStatuses` | The board columns that show active work. | In Progress, In Review, Blocked |
 | `repos.names` | The repositories. The first one shows the CI/CD data. | (none) |
-| `repos.commitDays` | People who committed in this number of days show with a grey dot. | 14 |
+| `repos.commitDays` | People who committed in this number of days show in the **Idle** row. | 14 |
 | `repos.blockedLabels` | Labels that give the status "Blocked". | blocked |
 | `ci.deployEnvironment` | The GitHub environment for the deployment line. Use `""` to hide the line. | production |
 | `pollMinutes` | The time between two full updates. | 3 |
@@ -381,6 +393,7 @@ You can also use the `GITHUB_TOKEN` environment variable, `GH_TOKEN`, or the `"t
 ## Limits
 
 - For each repository, GhTray reads a maximum of 50 open PRs, 50 assigned issues, 100 commits, and 6 workflow runs.
-- The flyout shows a maximum of 21 faces. People with active work show first.
-- GitHub does not record when an item moved to a column. Because of this, GhTray cannot show how long a person works on an item. The card shows the time of the last change.
+- **Needs you** shows a maximum of 6 items. Your own PRs show only for the repositories in the view.
+- With 8 or more active people, the **Team** rows use one line each.
+- GitHub does not record when an item moved to a column. Because of this, GhTray cannot show how long a person works on an item. The clock in the Team list counts the days since the last change.
 - If one repository or board fails, GhTray shows a warning. The data from the other sources stays visible.

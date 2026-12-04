@@ -3,8 +3,16 @@ namespace GhTray;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+#if DEBUG
+        if (args is ["--screenshot", var dir, ..])
+        {
+            ApplicationConfiguration.Initialize();
+            Screenshots.Run(dir, live: args.Contains("--live"));
+            return;
+        }
+#endif
         using var mutex = new Mutex(initiallyOwned: true, @"Local\GhTray.SingleInstance", out var isFirst);
         if (!isFirst) return; // already running in the tray
 

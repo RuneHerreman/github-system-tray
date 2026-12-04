@@ -156,6 +156,7 @@ public sealed class GitHubClient
         // Review requests, once per account (each login only sees its own requests).
         string? viewer = null;
         var reviews = new List<ReviewRequest>();
+        var mine = new List<MyPr>();
         var groups = (cfg.Repos?.Names ?? [])
             .GroupBy(n => cfg.AccountFor(n.Split('/')[0]) ?? "", StringComparer.OrdinalIgnoreCase)
             .Select(g => (Owner: (string?)g.First().Split('/')[0], Repos: (List<string>?)g.ToList()))
@@ -165,9 +166,10 @@ public sealed class GitHubClient
         {
             try
             {
-                var (v, list) = await FetchViewerAndReviewsAsync(owner, repos);
+                var (v, list, own) = await FetchViewerAndReviewsAsync(owner, repos);
                 if (cfg.AccountFor(owner) is null || viewer is null) viewer = v;
                 reviews.AddRange(list.Where(x => reviews.All(y => y.Url != x.Url)));
+                mine.AddRange(own.Where(x => mine.All(y => y.Url != x.Url)));
             }
             catch (Exception ex) when (ex is GitHubException or ConfigException)
             {
@@ -201,12 +203,12 @@ public sealed class GitHubClient
             .ThenBy(x => x.Login, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        return new Snapshot(title ?? "GitHub", boardUrl, ordered, ci, reviews, viewer, DateTime.Now, warnings);
+        return new Snapshot(title ?? "GitHub", boardUrl, ordered, ci, reviews, viewer, DateTime.Now, warnings, mine);
     }
 
     // ---------------------------------------------------------------- fragments
 
-    private const string Fragments = """
+    private const string ChecksFragment = """
         fragment Checks on Commit {
           committedDate
           statusCheckRollup {
@@ -218,6 +220,9 @@ public sealed class GitHubClient
             }
           }
         }
+        """;
+
+    private const string Fragments = ChecksFragment + """
         fragment PrFields on PullRequest {
           title number url updatedAt isDraft headRefName
           repository { nameWithOwner }
@@ -319,7 +324,7 @@ public sealed class GitHubClient
 
     private const string RepoQuery = """
         query($owner: String!, $name: String!, $prs: Boolean!, $issues: Boolean!, $history: Boolean!,
-              $since: GitTimestamp, $deploy: Boolean!, $envs: [String!]) {
+              $since: GitTimestamp, $deploy: Boolean!, $envs: [String!], $ci: Boolean!) {
           repository(owner: $owner, name: $name) {
             nameWithOwner
             url
@@ -339,6 +344,9 @@ public sealed class GitHubClient
                   ...Checks
                   history(first: 100, since: $since) @include(if: $history) {
                     nodes { committedDate author { name user { login avatarUrl } } }
+                  }
+                  recent: history(first: 8) @include(if: $ci) {
+                    nodes { statusCheckRollup { state } }
                   }
                 }
               }
@@ -367,6 +375,7 @@ public sealed class GitHubClient
             since = r.CommitDays > 0 ? DateTime.UtcNow.AddDays(-r.CommitDays).ToString("yyyy-MM-ddTHH:mm:ssZ") : null,
             deploy = wantDeploy,
             envs = wantDeploy ? new[] { env! } : null,
+            ci = isPrimary && ciOpts.Enabled,
         });
 
         var repo = data.Obj("repository") ?? throw new GitHubException($"Repository {fullName} not found (or no access).");
@@ -413,13 +422,23 @@ public sealed class GitHubClient
                         $"{url}/deployments/{Uri.EscapeDataString(env!)}");
                 }
 
+                // Newest first from GitHub; the strip reads oldest to newest.
+                var recent = head.Obj("recent")?.GetProperty("nodes").EnumerateArray()
+                    .Select(c => c.Obj("statusCheckRollup")?.Str("state") switch
+                    {
+                        "SUCCESS" => CheckState.Success,
+                        "FAILURE" or "ERROR" => CheckState.Failure,
+                        null => CheckState.None,
+                        _ => CheckState.Pending,
+                    })
+                    .Reverse().ToList();
                 var author = head.Obj("author");
                 ci = new CiInfo(name, url, defaultBranch,
                     ParseChecks(head).State,
                     head.Str("oid"),
                     head.Str("messageHeadline"),
                     author?.Obj("user")?.Str("login") ?? author?.Str("name"),
-                    [], null, null, deploy);
+                    [], null, null, deploy, head.Date("committedDate"), recent);
             }
         }
 
@@ -530,7 +549,22 @@ public sealed class GitHubClient
         if (state == CheckState.None && runs.FirstOrDefault(r => r.Branch == ci.DefaultBranch) is { } mainRun)
             state = mainRun.State;
 
-        return ci with { Runs = runs, CurrentBranch = currentBranch, CurrentBranchRun = branchRun, MainState = state };
+        // When main is red, find the job that failed, so "Open log" lands on the log instead of the run summary.
+        FailedJob? failedJob = null;
+        if (state == CheckState.Failure && runs.FirstOrDefault(r => r.Branch == ci.DefaultBranch && r.State == CheckState.Failure) is { Id: > 0 } failedRun)
+            failedJob = await FirstFailedJobAsync(ci.Repo, failedRun);
+
+        return ci with { Runs = runs, CurrentBranch = currentBranch, CurrentBranchRun = branchRun, MainState = state, MainFailedJob = failedJob };
+    }
+
+    private async Task<FailedJob?> FirstFailedJobAsync(string repo, CiRun run)
+    {
+        var root = await RestAsync($"repos/{repo}/actions/runs/{run.Id}/jobs?filter=latest&per_page=30");
+        if (root is null || !root.Value.TryGetProperty("jobs", out var jobs)) return new FailedJob(run.Name, run.Url);
+        foreach (var j in jobs.EnumerateArray())
+            if (j.Str("conclusion") is "failure" or "timed_out" or "startup_failure")
+                return new FailedJob(j.Str("name") ?? run.Name, j.Str("html_url") ?? run.Url);
+        return new FailedJob(run.Name, run.Url);
     }
 
     private async Task<List<CiRun>> GetRunsAsync(string path)
@@ -552,7 +586,8 @@ public sealed class GitHubClient
             var started = r.Date("run_started_at") ?? r.Date("created_at") ?? DateTimeOffset.Now;
             TimeSpan? duration = running ? null : (r.Date("updated_at") ?? started) - started;
             list.Add(new CiRun(r.Str("name") ?? "workflow", r.Str("head_branch") ?? "", state, running, started, duration,
-                r.Obj("actor")?.Str("login"), r.Str("html_url") ?? ""));
+                r.Obj("actor")?.Str("login"), r.Str("html_url") ?? "",
+                r.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number ? id.GetInt64() : 0));
         }
         return list;
     }
@@ -566,25 +601,68 @@ public sealed class GitHubClient
 
     // ---------------------------------------------------------------- viewer + review requests
 
+    // The viewer's own open PRs come along in the same request: review decision, merge state, checks and latest reviews.
     private const string ViewerQuery = """
-        query($q: String!) {
+        query($q: String!, $mine: String!) {
           viewer { login }
           search(query: $q, type: ISSUE, first: 20) {
-            nodes { ... on PullRequest { number title url repository { nameWithOwner } author { login } } }
+            nodes { ... on PullRequest { number title url updatedAt repository { nameWithOwner } author { login } } }
+          }
+          mine: search(query: $mine, type: ISSUE, first: 20) {
+            nodes {
+              ... on PullRequest {
+                number title url updatedAt isDraft headRefName reviewDecision mergeable
+                repository { nameWithOwner }
+                commits(last: 1) { nodes { commit { ...Checks } } }
+                latestReviews(first: 10) { nodes { state url submittedAt author { login } } }
+              }
+            }
           }
         }
         """;
 
-    private async Task<(string? Viewer, List<ReviewRequest> Reviews)> FetchViewerAndReviewsAsync(string? owner, List<string>? repos)
+    private async Task<(string? Viewer, List<ReviewRequest> Reviews, List<MyPr> Mine)> FetchViewerAndReviewsAsync(string? owner, List<string>? repos)
     {
-        var q = "is:open is:pr archived:false review-requested:@me";
-        if (repos is { Count: > 0 }) q += " " + string.Join(" ", repos.Select(r => "repo:" + r));
-        var data = await QueryAsync(owner, ViewerQuery, new { q });
+        var scope = repos is { Count: > 0 } ? " " + string.Join(" ", repos.Select(r => "repo:" + r)) : "";
+        var q = "is:open is:pr archived:false review-requested:@me" + scope;
+        var mine = "is:open is:pr archived:false author:@me" + scope;
+        var data = await QueryAsync(owner, ViewerQuery + ChecksFragment, new { q, mine });
         var list = new List<ReviewRequest>();
         foreach (var n in data.GetProperty("search").GetProperty("nodes").EnumerateArray())
             if (n.Str("url") is { } url)
-                list.Add(new ReviewRequest(n.Obj("repository")?.Str("nameWithOwner") ?? "", n.Int("number"), n.Str("title") ?? "", url, n.Obj("author")?.Str("login")));
-        return (data.Obj("viewer")?.Str("login"), list);
+                list.Add(new ReviewRequest(n.Obj("repository")?.Str("nameWithOwner") ?? "", n.Int("number"), n.Str("title") ?? "", url,
+                    n.Obj("author")?.Str("login"), n.Date("updatedAt")));
+
+        var prs = new List<MyPr>();
+        // Without a repo scope (board-only views) "author:@me" would list PRs from everywhere, so only keep scoped results.
+        if (scope.Length > 0 && data.Obj("mine")?.GetProperty("nodes") is { } nodes)
+            foreach (var n in nodes.EnumerateArray())
+                if (ParseMyPr(n) is { } pr) prs.Add(pr);
+        return (data.Obj("viewer")?.Str("login"), list, prs);
+    }
+
+    private static MyPr? ParseMyPr(JsonElement n)
+    {
+        if (n.Str("url") is not { } url) return null;
+        var info = ParsePrInfo(n);
+        var decision = n.Str("reviewDecision") switch
+        {
+            "APPROVED" => ReviewDecision.Approved,
+            "CHANGES_REQUESTED" => ReviewDecision.ChangesRequested,
+            "REVIEW_REQUIRED" => ReviewDecision.ReviewRequired,
+            _ => ReviewDecision.None,
+        };
+        // latestReviews holds each reviewer's latest review; the newest one of a kind names who and links to it.
+        var reviews = n.Obj("latestReviews")?.GetProperty("nodes").EnumerateArray().ToList() ?? [];
+        JsonElement? Newest(string state) => reviews.Where(r => r.Str("state") == state)
+            .OrderByDescending(r => r.Date("submittedAt")).Select(r => (JsonElement?)r).FirstOrDefault();
+        var changes = Newest("CHANGES_REQUESTED");
+        var approved = Newest("APPROVED");
+        return new MyPr(n.Obj("repository")?.Str("nameWithOwner") ?? "", n.Int("number"), n.Str("title") ?? "", url,
+            n.Str("headRefName") ?? "", n.Bool("isDraft"), n.Date("updatedAt") ?? DateTimeOffset.Now, decision,
+            n.Str("mergeable") == "CONFLICTING", info.Checks,
+            changes.Obj("author").Str("login"), changes.Str("url"), changes.Date("submittedAt"),
+            approved.Obj("author").Str("login"));
     }
 
     // ================================================================ change detection

@@ -83,28 +83,4 @@ public static class Avatars
         if (parts.Length >= 2) return $"{char.ToUpperInvariant(parts[0][0])}{char.ToUpperInvariant(parts[1][0])}";
         return login.Length >= 2 ? login[..2].ToUpperInvariant() : login.ToUpperInvariant();
     }
-
-    public static Color StatusColor(WorkStatus s) => s switch
-    {
-        WorkStatus.InProgress => Color.FromArgb(63, 185, 80),
-        WorkStatus.InReview => Color.FromArgb(163, 113, 247),
-        WorkStatus.Blocked => Color.FromArgb(248, 81, 73),
-        _ => Color.FromArgb(110, 118, 129),
-    };
-
-    public static Color CheckColor(CheckState s) => s switch
-    {
-        CheckState.Success => Color.FromArgb(63, 185, 80),
-        CheckState.Failure => Color.FromArgb(248, 81, 73),
-        CheckState.Pending => Color.FromArgb(227, 179, 65),
-        _ => Color.FromArgb(110, 118, 129),
-    };
-
-    public static string StatusText(WorkStatus s) => s switch
-    {
-        WorkStatus.InProgress => "In progress",
-        WorkStatus.InReview => "In review",
-        WorkStatus.Blocked => "Blocked",
-        _ => "Nothing active",
-    };
 }

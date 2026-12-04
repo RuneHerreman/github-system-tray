@@ -26,6 +26,8 @@ public sealed class TrayContext : ApplicationContext
 
     private Snapshot? _last;
     private string? _error;
+    private bool _refreshFailed;      // the last refresh threw: _last (if any) is older data
+    private DateTime? _lastSuccess;
     private bool _busy, _refreshQueued;
     private IntPtr _iconHandle;
     private RepoFolderInfo? _folder;
@@ -39,6 +41,9 @@ public sealed class TrayContext : ApplicationContext
         _popup = new PopupForm();
         _ = _popup.Handle; // creates the window now, so the WinForms sync context exists
         _popup.RefreshRequested += () => _ = RefreshAsync();
+        _popup.SettingsRequested += OpenSettings;
+        _popup.SignInRequested += SignIn;
+        _popup.ViewMenuRequested += ShowViewMenu;
 
         _openBoardItem = new ToolStripMenuItem("Open in browser", null, (_, _) => Shell.Open(_last?.BoardUrl)) { Enabled = false };
         _viewMenu = new ToolStripMenuItem("View");
@@ -109,6 +114,8 @@ public sealed class TrayContext : ApplicationContext
             }
             Notify(cfg, snap);
             _last = snap;
+            _refreshFailed = false;
+            _lastSuccess = DateTime.Now;
             // Partial failures (one repo or the board unreachable) show as a warning over the data that did load.
             var problems = snap.Warnings.Prepend(folderWarning).OfType<string>().ToList();
             _error = problems.Count switch
@@ -121,10 +128,12 @@ public sealed class TrayContext : ApplicationContext
         catch (Exception ex) when (ex is ConfigException or GitHubException)
         {
             _error = ex.Message;
+            _refreshFailed = true;
         }
         catch (Exception ex)
         {
             _error = $"Unexpected error: {ex.Message}";
+            _refreshFailed = true;
         }
         finally
         {
@@ -173,7 +182,8 @@ public sealed class TrayContext : ApplicationContext
         if (_last is { } s)
         {
             lines.Add($"{s.ActiveCount} item{(s.ActiveCount == 1 ? "" : "s")} active · {s.ActivePeople} {(s.ActivePeople == 1 ? "person" : "people")}");
-            if (s.Reviews.Count > 0) lines.Add($"{s.Reviews.Count} review{(s.Reviews.Count == 1 ? "" : "s")} waiting on you");
+            var needs = s.NeedsYou.Count;
+            if (needs > 0) lines.Add($"{needs} thing{(needs == 1 ? "" : "s")} need{(needs == 1 ? "s" : "")} you");
         }
         else if (_error is null)
         {
@@ -184,7 +194,8 @@ public sealed class TrayContext : ApplicationContext
         _tray.Text = tip.Length > 127 ? tip[..126] + "…" : tip; // NotifyIcon limit
 
         SetIcon();
-        _popup.SetData(_last, _error);
+        _popup.ViewName = ActiveView()?.Name;
+        _popup.SetData(_last, _error, _refreshFailed, _lastSuccess);
     }
 
     private void UpdateMenu()
@@ -332,33 +343,82 @@ public sealed class TrayContext : ApplicationContext
         catch (ConfigException) { return null; }
     }
 
+    private static List<ViewConfig> Views()
+    {
+        try { return AppConfig.ReadFile()?.Views ?? []; }
+        catch (ConfigException) { return []; }
+    }
+
+    private ViewConfig? ActiveView()
+    {
+        var views = Views();
+        return views.FirstOrDefault(v => v.Name.Equals(_state.ActiveView, StringComparison.OrdinalIgnoreCase)) ?? views.FirstOrDefault();
+    }
+
+    /// <summary>One menu item per view in config.json, the active one checked.</summary>
+    private List<ToolStripMenuItem> ViewItems()
+    {
+        var active = ActiveView();
+        return Views().Select(v =>
+        {
+            var item = new ToolStripMenuItem(v.Name) { Checked = v.Name == active?.Name };
+            if (v.Account is { Length: > 0 } acc) item.ShortcutKeyDisplayString = acc;
+            item.Click += (_, _) => SwitchView(v.Name);
+            return item;
+        }).ToList();
+    }
+
+    private void SwitchView(string name)
+    {
+        if (name == ActiveView()?.Name) return;
+        _state.ActiveView = name;
+        _state.Save();
+        _notifier.Reset(); // don't announce what's already waiting in the new view
+        _last = null; // don't keep showing the other view's people while loading
+        _error = null;
+        _refreshFailed = false;
+        UpdateUi();
+        _ = RefreshAsync();
+    }
+
     /// <summary>Fills the View submenu from config.json each time the menu opens.</summary>
     private void BuildViewMenu()
     {
         _viewMenu.DropDownItems.Clear();
-        List<ViewConfig> views;
-        try { views = AppConfig.ReadFile()?.Views ?? []; }
-        catch (ConfigException) { views = []; }
+        var items = ViewItems();
+        _viewMenu.Visible = items.Count > 0;
+        if (items.Count == 0) return;
+        _viewMenu.Text = $"View: {ActiveView()?.Name}";
+        _viewMenu.DropDownItems.AddRange(items.ToArray<ToolStripItem>());
+    }
 
-        _viewMenu.Visible = views.Count > 0;
-        if (views.Count == 0) return;
-        var active = views.FirstOrDefault(v => v.Name.Equals(_state.ActiveView, StringComparison.OrdinalIgnoreCase)) ?? views[0];
-        _viewMenu.Text = $"View: {active.Name}";
-        foreach (var v in views)
+    /// <summary>The flyout footer's "View: …" button: the same choices, opening upwards from the button.</summary>
+    private void ShowViewMenu(Control anchor)
+    {
+        var menu = new ContextMenuStrip();
+        menu.Items.AddRange(ViewItems().ToArray<ToolStripItem>());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Edit views…", null, (_, _) => OpenSettings());
+        menu.Closed += (_, _) => menu.BeginInvoke(menu.Dispose);
+        menu.Show(anchor, new Point(0, 0), ToolStripDropDownDirection.AboveRight);
+    }
+
+    /// <summary>Opens a terminal that runs the GitHub CLI sign-in; the flyout's Retry picks the new token up.</summary>
+    private void SignIn()
+    {
+        var account = ActiveView()?.Account;
+        var args = "auth login -h github.com -s read:project,read:org";
+        try
         {
-            var item = new ToolStripMenuItem(v.Name) { Checked = v == active };
-            if (v.Account is { Length: > 0 } acc) item.ShortcutKeyDisplayString = acc;
-            item.Click += (_, _) =>
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",
+                $"/k echo Signing in{(account is null ? "" : " as " + account)}. Close this window when done, then click Retry in GhTray. && gh {args}")
             {
-                if (v == active) return;
-                _state.ActiveView = v.Name;
-                _state.Save();
-                _notifier.Reset(); // don't announce what's already waiting in the new view
-                _last = null; // don't keep showing the other view's faces while loading
-                UpdateUi();
-                _ = RefreshAsync();
-            };
-            _viewMenu.DropDownItems.Add(item);
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            Toast("Couldn't start the GitHub CLI", ex.Message, null, ToolTipIcon.Error);
         }
     }
 
